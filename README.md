@@ -2,51 +2,61 @@
 
 **Fixed-term, collateral-backed ADA loans with transparent on-chain settlement.**
 
-Latch lets a lender publish a loan offer with an ADA amount, repayment amount, duration, and collateral asset. A borrower accepts by locking the required collateral. The borrower can repay before expiry to reclaim it; after expiry, the lender can claim collateral only if the loan remains unpaid.
+Latch lets a lender publish a fixed ADA loan offer. A borrower accepts by locking a specified Cardano native asset as collateral. Repayment returns collateral before the deadline; after expiry, the lender can claim it if the loan remains unpaid.
 
-This repository is the public submission for the **Cardano DevX Hackathon**. It was bootstrapped with `cardano-init` using the Contracts Library template. The protocol is an experimental hackathon prototype, not audited or suitable for real funds.
+This is a Cardano DevX Hackathon prototype built from a `cardano-init` scaffold and the Contracts Library example. It is experimental, unaudited, and not suitable for real funds.
 
 ## Why Latch
 
-Small Cardano users often need short-term liquidity without selling a long-term asset. Latch makes the key terms and settlement conditions visible on-chain: amount borrowed, amount due, deadline, borrower, lender, and collateral. No price oracle is needed for the core flow: lenders choose their own collateral requirements and borrowers choose whether to accept.
+Users can access short-term ADA liquidity without selling a long-term asset. Lender-set collateral and repayment terms are visible on-chain, and acceptance is voluntary. The MVP does not rely on a price oracle: this reduces dependencies but means collateral value can fall below the loan value. The UI must make this risk explicit.
 
-## MVP
+## Protocol flow
 
-1. **Create offer:** lender escrows ADA and publishes fixed terms.
-2. **Accept offer:** borrower locks the specified collateral and receives the loan.
-3. **Repay:** borrower pays the exact repayment amount before the deadline and unlocks collateral.
-4. **Claim default:** after the deadline, lender can claim the locked collateral for an unpaid loan.
-5. **Safety checks:** validators enforce state transitions, signatures, amounts, asset identity, and validity intervals.
+1. **Offer:** a lender escrows principal at the loan validator with immutable terms.
+2. **Accept:** the borrower signs, supplies the specified collateral, and receives principal. The validator records the borrower and due time in an Active continuation.
+3. **Repay:** before the due time, the borrower pays the stated amount to the lender and receives collateral back.
+4. **Default:** after the due time, the lender can claim the collateral.
+5. **Cancel:** the lender can reclaim an unaccepted offer.
 
-The design aims to keep funds in script UTxOs and make each transition auditable. The implementation and specification will be updated together as the MVP is built.
+Emergency pause from Contracts Library blocks new acceptances while leaving repayment and default settlement available. See [the protocol specification](spec/latch.md).
+
+## Current implementation status
+
+- An Aiken spending validator for Offer and Active states is in `on-chain/validators/latch.ak`.
+- It checks lender/borrower signatures, loan terms, collateral quantities, a single Latch input per transaction, the time boundary, and the Contracts Library pause setting on acceptance.
+- GitHub Actions runs `aiken check` and `aiken build`; check the Actions tab for the current result.
+- The generated gift-card implementation and CLI are still present as scaffold code. The Latch validator is not yet connected to a Latch transaction builder or web app.
+- No test-network deployment, script address, policy ID, or end-to-end demo is claimed yet.
 
 ## Repository layout
 
-- `on-chain/` — Aiken validators
-- `off-chain/` — MeshJS transaction construction and app logic
+- `on-chain/` — Aiken validator source and generated blueprint
+- `off-chain/` — generated MeshJS scaffold; Latch transaction builders are pending
 - `devnet/` — Yaci DevKit integration environment
-- `blueprint/` — generated CIP-57 validator blueprint
-- `spec/` — protocol design and invariants
+- `spec/latch.md` — protocol states, transitions, limits, and invariants
 
-## Getting started
+## Build
 
-Prerequisites: `just`, Aiken, Node.js, and the Yaci DevKit tooling used by the generated project.
+Prerequisites: Aiken 1.1.24, Node.js 22, and `just`.
 
 ```bash
-just build
-just test
+cd on-chain
+aiken check
+aiken build
 ```
 
-For local integration flows, see `devnet/README.md`. Public-network configuration belongs in a local `.env`; never commit seed phrases, signing keys, or API credentials. A safe template is provided in `off-chain/.env.example`.
+The GitHub Actions workflow runs the same on-chain checks for pushes to `main` and pull requests.
 
 ## Hackathon checklist
 
-- [ ] Replace the generated gift-card example with Latch validators and transactions.
-- [ ] Add validator unit tests for every valid and invalid transition.
-- [ ] Run a complete offer → accept → repay flow on a Cardano test network.
-- [ ] Publish validator addresses and policy IDs with reproducible build instructions.
+- [x] Select a distinct Cardano-native project concept and document its threat model.
+- [x] Add the first Latch state validator and continuous Aiken checks.
+- [ ] Compile and resolve all validator diagnostics.
+- [ ] Add adversarial tests for all transitions and invalid states.
+- [ ] Implement off-chain offer, accept, repay, default, and cancel transactions.
+- [ ] Run the full flow on testnet and publish script details.
 - [ ] Record a short end-to-end demo.
 
-## Status
+## Safety
 
-The repository has just been scaffolded. The README describes the intended MVP; it does not claim that the loan flows are implemented yet.
+Latch is a research prototype, not financial advice or a production lending protocol. It has no oracle, partial repayments, liquidation auctions, credit scoring, or audited security review. Do not use real funds.
