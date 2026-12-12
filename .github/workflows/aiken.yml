@@ -19,8 +19,7 @@ jobs:
           node-version: 22
       - name: Install Aiken toolchain
         run: |
-          npm install --global @aiken-lang/aikup
-          aikup 1.1.24
+          npm install --global @aiken-lang/aiken@1.1.24
       - name: Check validators and run on-chain tests
         working-directory: on-chain
         run: aiken check
