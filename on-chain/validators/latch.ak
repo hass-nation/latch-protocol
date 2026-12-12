@@ -71,8 +71,8 @@ fn has_active_loan(
     output.address == script_address
       && when output.datum is {
         InlineDatum(data) ->
-          if data is Active { terms: LoanTerms { offer_id: output_id, .. }, .. } {
-            output_id == offer_id
+          if data is Active {
+            data.terms.offer_id == offer_id
           } else {
             False
           }
@@ -90,8 +90,8 @@ fn has_open_offer(
     output.address == script_address
       && when output.datum is {
         InlineDatum(data) ->
-          if data is Offer { terms: LoanTerms { offer_id: output_id, .. } } {
-            output_id == offer_id
+          if data is Offer {
+            data.terms.offer_id == offer_id
           } else {
             False
           }
@@ -144,8 +144,8 @@ validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
                   output.address == own_input.output.address
                     && when output.datum is {
                       InlineDatum(data) ->
-                        if data is Active { terms: next_terms, borrower: next_borrower, .. } {
-                          next_terms == terms && next_borrower == borrower
+                        if data is Active {
+                          data.terms == terms && data.borrower == borrower
                         } else {
                           False
                         }
