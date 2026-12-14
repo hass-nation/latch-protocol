@@ -1,6 +1,7 @@
 import { getBundledValidators, hasBundledBlueprint } from "./contract.js";
 import {
   createGiftCardContractFromEnv,
+  createLatchContractFromEnv,
   createWalletFromEnv,
   DEPLOYMENT_FILE,
   type GiftCardEnv,
@@ -13,6 +14,7 @@ import {
   waitUntil,
 } from "./node.js";
 import { launchSettings } from "./settings.js";
+import { impliedApr, type LoanUtxo } from "./latch.js";
 
 // Runnable entry point for `just dev` / `npm start` and the Settings and gift
 // card commands. It submits real transactions when the blueprint is bundled and
@@ -25,6 +27,11 @@ import { launchSettings } from "./settings.js";
 //   npx tsx src/cli.ts pause | unpause         # propose + apply the pause flag
 //   npx tsx src/cli.ts create <name> <lovelace>
 //   npx tsx src/cli.ts redeem <createTxHash>
+//
+// Latch loans (each <ref> is <txHash>#<outputIndex> of a loan UTxO; see `loans`):
+//   npx tsx src/cli.ts loans
+//   npx tsx src/cli.ts offer <principal> <repayment> <durationMs> <collateralUnit> <quantity>
+//   npx tsx src/cli.ts accept <ref> | repay <ref> | claim <ref> | cancel <ref>
 
 async function printStatus(): Promise<void> {
   if (!hasBundledBlueprint()) {
@@ -201,6 +208,122 @@ async function redeem(createTxHash: string): Promise<void> {
   console.log(`  tx: ${txHash}`);
 }
 
+// ---------------------------------------------------------------------------
+// Latch loans
+// ---------------------------------------------------------------------------
+
+async function connectLatch() {
+  const env = requireEnv();
+  const deployment = loadDeployment();
+  if (deployment === null) {
+    throw new Error(
+      `No Settings instance (${DEPLOYMENT_FILE} missing). Launch one first: ` +
+        "npx tsx src/cli.ts settings-init",
+    );
+  }
+  return createLatchContractFromEnv({ env, deployment });
+}
+
+function describeLoan({ utxo, datum }: LoanUtxo): string {
+  const t = datum.terms;
+  const ada = (l: bigint) => `${Number(l) / 1_000_000} ADA`;
+  const head =
+    `${utxo.input.txHash}#${utxo.input.outputIndex}  ${datum.state.toUpperCase()}\n` +
+    `  principal ${ada(t.principal)}, repay ${ada(t.repayment)} ` +
+    `(${impliedApr(t).toFixed(1)}% APR) over ${Number(t.durationMs) / 3_600_000} h\n` +
+    `  collateral ${t.collateralQuantity} x ${t.collateralPolicy}.${t.collateralName}\n` +
+    `  lender ${t.lender}`;
+  return datum.state === "active"
+    ? `${head}\n  borrower ${datum.borrower}, due ${new Date(Number(datum.dueAt)).toISOString()}`
+    : head;
+}
+
+async function findLoan(latch: Awaited<ReturnType<typeof connectLatch>>["latch"], ref: string) {
+  const [txHash, index] = ref.split("#");
+  const loans = await latch.listLoans();
+  const found = loans.find(
+    (l) => l.utxo.input.txHash === txHash && l.utxo.input.outputIndex === Number(index ?? 0),
+  );
+  if (found === undefined) throw new Error(`No Latch loan at ${ref}. List them with: loans`);
+  return found;
+}
+
+async function submit(
+  built: { sign(): Promise<unknown>; submit(): Promise<unknown>; txHash: string },
+  provider: Awaited<ReturnType<typeof connectLatch>>["provider"],
+  address: string,
+): Promise<string> {
+  await built.sign();
+  await built.submit();
+  await waitForTx(provider, built.txHash, address);
+  return built.txHash;
+}
+
+async function latchCommand(command: string, args: string[]): Promise<void> {
+  const { latch, wallet, provider } = await connectLatch();
+  const address = await wallet.getChangeAddress();
+
+  switch (command) {
+    case "loans": {
+      const loans = await latch.listLoans();
+      console.log(`Latch script: ${latch.scriptAddress}`);
+      if (loans.length === 0) console.log("No offers or loans.");
+      for (const loan of loans) console.log(describeLoan(loan));
+      return;
+    }
+    case "offer": {
+      if (args.length < 5) {
+        throw new Error(
+          "usage: offer <principalLovelace> <repaymentLovelace> <durationMs> <collateralUnit> <quantity>",
+        );
+      }
+      if (await topupOnDevnet(provider, address, "10000")) {
+        console.log(`Funded ${address.slice(0, 20)}. from the devnet faucet.`);
+      }
+      const { built, terms } = await latch.createOffer({
+        principal: BigInt(args[0]!),
+        repayment: BigInt(args[1]!),
+        durationMs: BigInt(args[2]!),
+        collateralUnit: args[3]!,
+        collateralQuantity: BigInt(args[4]!),
+      });
+      const txHash = await submit(built, provider, address);
+      console.log(`Offer ${terms.offerId} posted.`);
+      console.log(`  tx: ${txHash}`);
+      console.log(`Accept it with:  npx tsx src/cli.ts accept ${txHash}#0`);
+      return;
+    }
+    case "accept":
+    case "repay":
+    case "claim":
+    case "cancel": {
+      if (args.length < 1) throw new Error(`usage: ${command} <txHash>#<outputIndex>`);
+      const { utxo } = await findLoan(latch, args[0]!);
+      if (command === "accept") {
+        const { built, dueAt } = await latch.acceptOffer(utxo);
+        const txHash = await submit(built, provider, address);
+        console.log(`Loan accepted; due ${new Date(Number(dueAt)).toISOString()}.`);
+        console.log(`  tx: ${txHash}`);
+        console.log(`Repay it with:  npx tsx src/cli.ts repay ${txHash}#0`);
+        return;
+      }
+      const built =
+        command === "repay"
+          ? await latch.repay(utxo)
+          : command === "claim"
+            ? await latch.claimDefault(utxo)
+            : await latch.cancelOffer(utxo);
+      const txHash = await submit(built, provider, address);
+      const done = { repay: "Loan repaid", claim: "Collateral claimed", cancel: "Offer cancelled" }[
+        command
+      ];
+      console.log(`${done}.`);
+      console.log(`  tx: ${txHash}`);
+      return;
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
 
@@ -235,10 +358,19 @@ async function main(): Promise<void> {
       }
       await redeem(args[0]!);
       break;
+    case "loans":
+    case "offer":
+    case "accept":
+    case "repay":
+    case "claim":
+    case "cancel":
+      await latchCommand(command, args);
+      break;
     default:
       throw new Error(
         `Unknown command "${command}". ` +
-          "Use: status | settings-init | pause | unpause | create | redeem",
+          "Use: status | settings-init | pause | unpause | create | redeem | " +
+          "loans | offer | accept | repay | claim | cancel",
       );
   }
 }

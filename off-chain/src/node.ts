@@ -10,6 +10,7 @@ import {
 } from "@meshsdk/core";
 
 import { GiftCardContract } from "./contract.js";
+import { LatchContract } from "./latch.js";
 import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
 
 // Node-only helpers: reading configuration from the environment, persisting the
@@ -226,6 +227,23 @@ export async function createGiftCardContractFromEnv(options: {
   });
 
   return { contract, settings, wallet, provider };
+}
+
+/**
+ * Wire up the provider, the wallet, and a LatchContract gated by the Settings
+ * instance in `deployment`. Backend convenience; a frontend constructs
+ * LatchContract directly with its own wallet and provider.
+ */
+export async function createLatchContractFromEnv(options: {
+  env: GiftCardEnv;
+  deployment: SettingsDeployment;
+}): Promise<{ latch: LatchContract; wallet: MeshWallet; provider: ChainProvider }> {
+  const { env, deployment } = options;
+  const { wallet, provider } = await createWalletFromEnv(env);
+  const network = await resolveNetwork(env, provider);
+  const settings = new ProtocolSettings({ provider, wallet, network, deployment });
+  const latch = new LatchContract({ provider, network, wallet, settings: settings.ref });
+  return { latch, wallet, provider };
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
