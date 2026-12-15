@@ -3,7 +3,7 @@ use aiken/crypto.{VerificationKeyHash}
 use aiken/interval.{
   Finite, IntervalBound, is_entirely_after, is_entirely_before,
 }
-use cardano/address.{Address, Credential, VerificationKey}
+use cardano/address.{Address, Credential, Inline, VerificationKey}
 use cardano/assets.{
   AssetName, Assets, PolicyId, add, from_asset, from_lovelace, lovelace_of,
   quantity_of,
@@ -17,10 +17,24 @@ use protocol_settings
 /// Longest loan term the MVP accepts: 30 days, in milliseconds.
 pub const max_duration_ms = 2_592_000_000
 
+/// Widest validity window an Accept transaction may use: 15 minutes.
+/// The borrower controls the upper bound, which anchors `due_at`, so capping
+/// the window keeps the due date close to the real acceptance time.
+pub const max_accept_window_ms = 900_000
+
+/// Longest configurable grace period: 7 days, in milliseconds.
+pub const max_grace_period_ms = 604_800_000
+
+/// Highest protocol fee: 10% of the repayment, in basis points.
+pub const max_fee_bps = 1_000
+
 /// Immutable economics shared by the offer and active-loan states.
 pub type LoanTerms {
   offer_id: ByteArray,
   lender: VerificationKeyHash,
+  /// Optional key stake credential of the lender. When set, a repayment must
+  /// also go to an output carrying this stake credential.
+  lender_stake: Option<VerificationKeyHash>,
   principal: Int,
   repayment: Int,
   duration_ms: Int,
@@ -62,6 +76,44 @@ fn lovelace_paid_to(outputs: List<Output>, key_hash: VerificationKeyHash) -> Int
       }
     },
   )
+}
+
+/// Whether an output pays the lender: always to the payment key, and to the
+/// recorded stake credential too when the terms carry one.
+fn paid_to_lender(
+  output: Output,
+  lender: VerificationKeyHash,
+  lender_stake: Option<VerificationKeyHash>,
+) -> Bool {
+  let payment_ok = output.address.payment_credential == VerificationKey(lender)
+  when lender_stake is {
+    Some(stake) ->
+      payment_ok && output.address.stake_credential == Some(Inline(VerificationKey(stake)))
+    None -> payment_ok
+  }
+}
+
+fn lovelace_paid_to_lender(
+  outputs: List<Output>,
+  lender: VerificationKeyHash,
+  lender_stake: Option<VerificationKeyHash>,
+) -> Int {
+  list.foldl(
+    outputs,
+    0,
+    fn(output, total) {
+      if paid_to_lender(output, lender, lender_stake) {
+        total + lovelace_of(output.value)
+      } else {
+        total
+      }
+    },
+  )
+}
+
+/// Protocol fee on a repayment: fee_bps basis points, rounded down.
+fn fee_for(repayment: Int, fee_bps: Int) -> Int {
+  repayment * fee_bps / 10_000
 }
 
 fn asset_paid_to(
@@ -127,10 +179,20 @@ fn continuations_for(
 ///
 /// An Offer is posted as an inline datum with principal escrowed in lovelace.
 /// Accept transitions it into exactly one Active continuation while paying the
-/// principal to the borrower. Repay returns collateral to the borrower and
-/// pays the lender. ClaimDefault transfers collateral to the lender only after
-/// the due time. CancelOffer returns an unaccepted offer to its lender.
-validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
+/// principal to the borrower. The Accept validity window is capped at
+/// `max_accept_window_ms` so the borrower cannot push the due date far ahead.
+/// Repay returns collateral to the borrower, pays the lender (including the
+/// recorded stake credential when present) and pays the protocol fee to the
+/// treasury; it stays open until `due_at + grace_period_ms`. ClaimDefault
+/// transfers collateral to the lender only after that grace window.
+/// CancelOffer returns an unaccepted offer to its lender.
+validator latch(
+  settings_policy: PolicyId,
+  settings_token_name: AssetName,
+  treasury: VerificationKeyHash,
+  fee_bps: Int,
+  grace_period_ms: Int,
+) {
   spend(
     datum: Option<LoanDatum>,
     action: Action,
@@ -154,6 +216,10 @@ validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
     when loan is {
       Offer { terms } -> and {
           single_latch_input,
+          fee_bps >= 0,
+          fee_bps <= max_fee_bps,
+          grace_period_ms >= 0,
+          grace_period_ms <= max_grace_period_ms,
           terms.principal > 0,
           terms.repayment >= terms.principal,
           terms.duration_ms > 0,
@@ -168,6 +234,7 @@ validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
                 settings_token_name,
               )
               expect IntervalBound { bound_type: Finite(accept_until), .. } = tx.validity_range.upper_bound
+              expect IntervalBound { bound_type: Finite(accept_from), .. } = tx.validity_range.lower_bound
               // Exactly one output may carry this offer forward, at the same
               // address, as the Active state with unchanged terms.
               expect [continuation] = continuations_for(
@@ -185,6 +252,8 @@ validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
               and {
                 !settings.pause_protocol,
                 signed(tx, borrower),
+                accept_from <= accept_until,
+                accept_until - accept_from <= max_accept_window_ms,
                 continuation.address == own_address,
                 next_terms == terms,
                 next_borrower == borrower,
@@ -208,12 +277,29 @@ validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
 
       Active { terms, borrower, due_at } -> and {
           single_latch_input,
+          fee_bps >= 0,
+          fee_bps <= max_fee_bps,
+          grace_period_ms >= 0,
+          grace_period_ms <= max_grace_period_ms,
+          terms.principal > 0,
+          terms.repayment >= terms.principal,
+          terms.duration_ms > 0,
+          terms.duration_ms <= max_duration_ms,
+          terms.collateral_quantity > 0,
           continuations_for(tx.outputs, script, terms.offer_id) == [],
           when action is {
             Repay -> and {
                 signed(tx, borrower),
-                is_entirely_before(tx.validity_range, due_at),
-                lovelace_paid_to(tx.outputs, terms.lender) >= terms.repayment,
+                is_entirely_before(tx.validity_range, due_at + grace_period_ms),
+                lovelace_paid_to_lender(
+                  tx.outputs,
+                  terms.lender,
+                  terms.lender_stake,
+                ) >= terms.repayment,
+                lovelace_paid_to(tx.outputs, treasury) >= fee_for(
+                  terms.repayment,
+                  fee_bps,
+                ),
                 asset_paid_to(
                   tx.outputs,
                   borrower,
@@ -223,7 +309,7 @@ validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
               }
             ClaimDefault -> and {
                 signed(tx, terms.lender),
-                is_entirely_after(tx.validity_range, due_at),
+                is_entirely_after(tx.validity_range, due_at + grace_period_ms),
                 asset_paid_to(
                   tx.outputs,
                   terms.lender,
@@ -245,8 +331,9 @@ validator latch(settings_policy: PolicyId, settings_token_name: AssetName) {
 // ## Tests
 //
 // Fixtures: a 50 ADA loan repaid with 55 ADA over one day, collateralised by
-// 100 units of a native asset. Acceptance happens with an upper validity bound
-// of `accept_until`, so the loan is due at `accept_until + duration`.
+// 100 units of a native asset. Acceptance happens with a finite validity window
+// ending at `accept_until`, so the loan is due at `accept_until + duration`.
+// Repayment stays open until `due + grace`; default is claimable after it.
 
 const script_hash = #"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
@@ -255,6 +342,12 @@ const lender = #"01010101010101010101010101010101010101010101010101010101"
 const borrower = #"02020202020202020202020202020202020202020202020202020202"
 
 const attacker = #"03030303030303030303030303030303030303030303030303030303"
+
+const treasury = #"04040404040404040404040404040404040404040404040404040404"
+
+const lender_stake = #"05050505050505050505050505050505050505050505050505050505"
+
+const other_stake = #"06060606060606060606060606060606060606060606060606060606"
 
 const collateral_policy =
   #"cccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -267,10 +360,17 @@ const one_day = 86_400_000
 
 const due = accept_until + one_day
 
+const test_grace_period = 3_600_000
+
+const due_grace = due + test_grace_period
+
+const test_fee_bps = 0
+
 fn test_terms() -> LoanTerms {
   LoanTerms {
     offer_id: "offer-1",
     lender,
+    lender_stake: None,
     principal: 50_000_000,
     repayment: 55_000_000,
     duration_ms: one_day,
@@ -278,6 +378,10 @@ fn test_terms() -> LoanTerms {
     collateral_name,
     collateral_quantity: 100,
   }
+}
+
+fn staked_terms() -> LoanTerms {
+  LoanTerms { ..test_terms(), lender_stake: Some(lender_stake) }
 }
 
 fn script_address() -> Address {
@@ -304,6 +408,22 @@ fn wallet_output(owner: VerificationKeyHash, value: Assets) -> Output {
   }
 }
 
+fn staked_wallet_output(
+  owner: VerificationKeyHash,
+  stake: VerificationKeyHash,
+  value: Assets,
+) -> Output {
+  Output {
+    address: Address {
+      ..address.from_verification_key(owner),
+      stake_credential: Some(Inline(VerificationKey(stake))),
+    },
+    value,
+    datum: NoDatum,
+    reference_script: None,
+  }
+}
+
 fn script_output(at: Address, value: Assets, loan: LoanDatum) -> Output {
   let data: Data = loan
   Output {
@@ -320,6 +440,10 @@ fn offer_datum() -> LoanDatum {
 
 fn active_datum() -> LoanDatum {
   Active { terms: test_terms(), borrower, due_at: due }
+}
+
+fn staked_active_datum() -> LoanDatum {
+  Active { terms: staked_terms(), borrower, due_at: due }
 }
 
 fn offer_input() -> Input {
@@ -344,14 +468,32 @@ fn active_input() -> Input {
   }
 }
 
+fn staked_active_input() -> Input {
+  Input {
+    output_reference: ref(0),
+    output: script_output(
+      script_address(),
+      from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 100),
+      staked_active_datum(),
+    ),
+  }
+}
+
 fn wallet_input(index: Int, owner: VerificationKeyHash, value: Assets) -> Input {
   Input { output_reference: ref(index), output: wallet_output(owner, value) }
 }
 
 fn run(loan: LoanDatum, action: Action, tx: Transaction) -> Bool {
+  run_with_fee(loan, action, tx, test_fee_bps)
+}
+
+fn run_with_fee(loan: LoanDatum, action: Action, tx: Transaction, fee_bps: Int) -> Bool {
   latch.spend(
     test_settings_policy,
     test_settings_token_name,
+    treasury,
+    fee_bps,
+    test_grace_period,
     Some(loan),
     action,
     ref(0),
@@ -382,7 +524,7 @@ fn accept_tx(outputs: List<Output>) -> Transaction {
       ),
     ],
     outputs,
-    validity_range: interval.between(0, accept_until),
+    validity_range: interval.between(accept_until - 600_000, accept_until),
     extra_signatories: [borrower],
   }
     |> with_settings(False)
@@ -397,6 +539,36 @@ fn good_accept_outputs() -> List<Output> {
 
 test accept_succeeds() {
   run(offer_datum(), Accept { borrower }, accept_tx(good_accept_outputs()))
+}
+
+test accept_succeeds_at_max_validity_window() {
+  let tx = Transaction {
+    ..accept_tx(good_accept_outputs()),
+    validity_range: interval.between(
+      accept_until - max_accept_window_ms,
+      accept_until,
+    ),
+  }
+  run(offer_datum(), Accept { borrower }, tx)
+}
+
+test accept_fails_with_wide_validity_window() {
+  let tx = Transaction {
+    ..accept_tx(good_accept_outputs()),
+    validity_range: interval.between(
+      accept_until - max_accept_window_ms - 1,
+      accept_until,
+    ),
+  }
+  !run(offer_datum(), Accept { borrower }, tx)
+}
+
+test accept_fails_with_unbounded_lower_bound() fail {
+  let tx = Transaction {
+    ..accept_tx(good_accept_outputs()),
+    validity_range: interval.before(accept_until),
+  }
+  run(offer_datum(), Accept { borrower }, tx)
 }
 
 test accept_fails_when_paused() {
@@ -496,7 +668,7 @@ test accept_fails_with_duplicate_continuations() fail {
 test accept_fails_with_continuation_at_other_stake_key() {
   let staked = Address {
     ..script_address(),
-    stake_credential: Some(address.Inline(VerificationKey(attacker))),
+    stake_credential: Some(Inline(VerificationKey(attacker))),
   }
   let outputs = [
     script_output(
@@ -523,7 +695,7 @@ test accept_fails_when_two_offers_are_spent() {
     output: script_output(
       Address {
         ..script_address(),
-        stake_credential: Some(address.Inline(VerificationKey(attacker))),
+        stake_credential: Some(Inline(VerificationKey(attacker))),
       },
       from_lovelace(50_000_000),
       Offer { terms: LoanTerms { ..test_terms(), offer_id: "offer-2" } },
@@ -576,6 +748,12 @@ test cancel_succeeds() {
     CancelOffer,
     cancel_tx(lender, [wallet_output(lender, from_lovelace(50_000_000))]),
   )
+}
+
+test cancel_succeeds_even_when_paused() {
+  let tx = cancel_tx(lender, [wallet_output(lender, from_lovelace(50_000_000))])
+    |> with_settings(True)
+  run(offer_datum(), CancelOffer, tx)
 }
 
 test cancel_fails_for_non_lender() {
@@ -631,8 +809,20 @@ fn good_repay_outputs() -> List<Output> {
   ]
 }
 
+fn fee_repay_outputs(fee: Int) -> List<Output> {
+  list.push(good_repay_outputs(), wallet_output(treasury, from_lovelace(fee)))
+}
+
 test repay_succeeds() {
   run(active_datum(), Repay, repay_tx(borrower, due - 1, good_repay_outputs()))
+}
+
+test repay_succeeds_during_grace() {
+  run(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due_grace - 1, good_repay_outputs()),
+  )
 }
 
 test repay_succeeds_even_when_paused() {
@@ -641,8 +831,12 @@ test repay_succeeds_even_when_paused() {
   run(active_datum(), Repay, tx)
 }
 
-test repay_fails_at_due_time() {
-  !run(active_datum(), Repay, repay_tx(borrower, due, good_repay_outputs()))
+test repay_fails_at_grace_end() {
+  !run(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due_grace, good_repay_outputs()),
+  )
 }
 
 test repay_fails_with_unbounded_validity() {
@@ -699,6 +893,99 @@ test active_loan_cannot_be_cancelled() {
   )
 }
 
+// ### Repay: lender stake credential
+
+fn staked_repay_tx(outputs: List<Output>) -> Transaction {
+  Transaction {
+    ..placeholder,
+    inputs: [
+      staked_active_input(),
+      wallet_input(1, borrower, from_lovelace(60_000_000)),
+    ],
+    outputs,
+    validity_range: interval.between(0, due - 1),
+    extra_signatories: [borrower],
+  }
+}
+
+fn collateral_back() -> Output {
+  wallet_output(
+    borrower,
+    from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 100),
+  )
+}
+
+test repay_succeeds_with_lender_stake() {
+  let outputs = [
+    staked_wallet_output(lender, lender_stake, from_lovelace(55_000_000)),
+    collateral_back(),
+  ]
+  run(staked_active_datum(), Repay, staked_repay_tx(outputs))
+}
+
+test repay_fails_when_lender_stake_missing() {
+  let outputs = [
+    wallet_output(lender, from_lovelace(55_000_000)),
+    collateral_back(),
+  ]
+  !run(staked_active_datum(), Repay, staked_repay_tx(outputs))
+}
+
+test repay_fails_when_lender_stake_differs() {
+  let outputs = [
+    staked_wallet_output(lender, other_stake, from_lovelace(55_000_000)),
+    collateral_back(),
+  ]
+  !run(staked_active_datum(), Repay, staked_repay_tx(outputs))
+}
+
+// ### Repay: protocol fee
+
+test repay_succeeds_with_protocol_fee() {
+  run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, fee_repay_outputs(275_000)),
+    50,
+  )
+}
+
+test repay_fails_with_short_protocol_fee() {
+  !run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, fee_repay_outputs(274_999)),
+    50,
+  )
+}
+
+test repay_succeeds_with_zero_fee_and_no_treasury_output() {
+  run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, good_repay_outputs()),
+    0,
+  )
+}
+
+test repay_fails_with_fee_above_max() {
+  !run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, fee_repay_outputs(10_000_000)),
+    max_fee_bps + 1,
+  )
+}
+
+test repay_fails_with_negative_fee() {
+  !run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, good_repay_outputs()),
+    -1,
+  )
+}
+
 // ### Default
 
 fn default_tx(signer: VerificationKeyHash, lower: Int) -> Transaction {
@@ -717,7 +1004,20 @@ fn default_tx(signer: VerificationKeyHash, lower: Int) -> Transaction {
 }
 
 test claim_default_succeeds() {
-  run(active_datum(), ClaimDefault, default_tx(lender, due + 1))
+  run(active_datum(), ClaimDefault, default_tx(lender, due_grace + 1))
+}
+
+test claim_default_succeeds_even_when_paused() {
+  let tx = default_tx(lender, due_grace + 1) |> with_settings(True)
+  run(active_datum(), ClaimDefault, tx)
+}
+
+test claim_default_fails_during_grace() {
+  !run(active_datum(), ClaimDefault, default_tx(lender, due + 1))
+}
+
+test claim_default_fails_at_grace_end() {
+  !run(active_datum(), ClaimDefault, default_tx(lender, due_grace))
 }
 
 test claim_default_fails_at_due_time() {
@@ -730,24 +1030,28 @@ test claim_default_fails_early() {
 
 test claim_default_fails_with_unbounded_validity() {
   let tx = Transaction {
-    ..default_tx(lender, due + 1),
-    validity_range: interval.before(due + 1_000),
+    ..default_tx(lender, due_grace + 1),
+    validity_range: interval.before(due_grace + 1_000),
   }
   !run(active_datum(), ClaimDefault, tx)
 }
 
 test claim_default_fails_for_non_lender() {
-  !run(active_datum(), ClaimDefault, default_tx(attacker, due + 1))
+  !run(active_datum(), ClaimDefault, default_tx(attacker, due_grace + 1))
 }
 
 test claim_default_fails_when_collateral_goes_elsewhere() {
   let tx = Transaction {
-    ..default_tx(lender, due + 1),
+    ..default_tx(lender, due_grace + 1),
     outputs: [wallet_output(attacker, collateral(100))],
   }
   !run(active_datum(), ClaimDefault, tx)
 }
 
-test repay_after_default_window_fails() {
-  !run(active_datum(), Repay, repay_tx(borrower, due + 1, good_repay_outputs()))
+test repay_after_grace_fails() {
+  !run(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due_grace + 1, good_repay_outputs()),
+  )
 }

@@ -4,8 +4,8 @@ import type { LoanRow } from "./types";
 
 // Sample rows for the offline demo. They are example loans with valid shapes,
 // labelled "sample" everywhere they appear, and never presented as chain data.
-// Every derived number (APR, term, due state) is computed by the same helpers
-// the live rows use, so the demo shows the real arithmetic.
+// Every derived number (APR, term, due state, grace state, fee) is computed by
+// the same helpers the live rows use, so the demo shows the real arithmetic.
 const LENDER = "a1".repeat(28);
 const BORROWER = "b2".repeat(28);
 const DAY = 86_400_000n;
@@ -14,6 +14,7 @@ function terms(overrides: Partial<LoanTerms> = {}): LoanTerms {
   return {
     offerId: "01",
     lender: LENDER,
+    lenderStake: null,
     principal: 500_000_000n, // 500 ADA
     repayment: 520_000_000n, // 4% over the term
     durationMs: 14n * DAY,
@@ -64,6 +65,25 @@ export function sampleRows(now = Date.now()): LoanRow[] {
         }),
         borrower: BORROWER,
         dueAt: BigInt(now + 6 * Number(DAY)),
+      },
+    },
+    {
+      // 30 minutes past due, still inside the default 1-hour grace window:
+      // repayment is open and the lender cannot claim yet.
+      id: "sample-loan-grace",
+      sample: true,
+      utxo: null,
+      datum: {
+        state: "active",
+        terms: terms({
+          offerId: "05",
+          principal: 400_000_000n,
+          repayment: 412_000_000n,
+          durationMs: 10n * DAY,
+          collateralQuantity: 150n,
+        }),
+        borrower: BORROWER,
+        dueAt: BigInt(now - 30 * 60_000),
       },
     },
     {

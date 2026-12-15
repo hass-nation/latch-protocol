@@ -13,6 +13,7 @@ import {
   waitForTx,
   waitUntil,
 } from "./node.js";
+import { mintDemoToken } from "./demoToken.js";
 import { launchSettings } from "./settings.js";
 import { impliedApr, type LoanUtxo } from "./latch.js";
 
@@ -32,6 +33,8 @@ import { impliedApr, type LoanUtxo } from "./latch.js";
 //   npx tsx src/cli.ts loans
 //   npx tsx src/cli.ts offer <principal> <repayment> <durationMs> <collateralUnit> <quantity>
 //   npx tsx src/cli.ts accept <ref> | repay <ref> | claim <ref> | cancel <ref>
+// Demo-only helper (not part of the Latch protocol):
+//   npx tsx src/cli.ts mint-demo-token [quantity]
 
 async function printStatus(): Promise<void> {
   if (!hasBundledBlueprint()) {
@@ -224,7 +227,7 @@ async function connectLatch() {
   return createLatchContractFromEnv({ env, deployment });
 }
 
-function describeLoan({ utxo, datum }: LoanUtxo): string {
+function describeLoan({ utxo, datum }: LoanUtxo, gracePeriodMs: number): string {
   const t = datum.terms;
   const ada = (l: bigint) => `${Number(l) / 1_000_000} ADA`;
   const head =
@@ -233,9 +236,12 @@ function describeLoan({ utxo, datum }: LoanUtxo): string {
     `(${impliedApr(t).toFixed(1)}% APR) over ${Number(t.durationMs) / 3_600_000} h\n` +
     `  collateral ${t.collateralQuantity} x ${t.collateralPolicy}.${t.collateralName}\n` +
     `  lender ${t.lender}`;
-  return datum.state === "active"
-    ? `${head}\n  borrower ${datum.borrower}, due ${new Date(Number(datum.dueAt)).toISOString()}`
-    : head;
+  if (datum.state !== "active") return head;
+  const graceDeadline = datum.dueAt + BigInt(gracePeriodMs);
+  return (
+    `${head}\n  borrower ${datum.borrower}, due ${new Date(Number(datum.dueAt)).toISOString()}` +
+    `, repay until ${new Date(Number(graceDeadline)).toISOString()} (grace period)`
+  );
 }
 
 async function findLoan(latch: Awaited<ReturnType<typeof connectLatch>>["latch"], ref: string) {
@@ -259,6 +265,32 @@ async function submit(
   return built.txHash;
 }
 
+async function mintDemoTokenCommand(args: string[]): Promise<void> {
+  const quantityText = args[0] ?? "1000";
+  if (!/^\d+$/.test(quantityText) || BigInt(quantityText) <= 0n) {
+    throw new Error("usage: mint-demo-token [quantity] (a whole number greater than 0)");
+  }
+  const quantity = BigInt(quantityText);
+  // No Settings instance is needed: this is a plain native-script mint.
+  const env = requireEnv();
+  const { wallet, provider } = await createWalletFromEnv(env);
+  const address = await wallet.getChangeAddress();
+  if (await topupOnDevnet(provider, address, "10000")) {
+    console.log(`Funded ${address.slice(0, 20)}. from the devnet faucet.`);
+  }
+  const network = await resolveNetwork(env, provider);
+  const token = await mintDemoToken({ provider, wallet, network, quantity });
+  console.log(`Minted ${quantity} demo tokens (test asset, not part of the Latch protocol).`);
+  console.log(`  tx:         ${token.txHash}`);
+  console.log(`  policy id:  ${token.policyId}`);
+  console.log(`  asset name: ${token.assetName} (hex)`);
+  console.log(`  unit:       ${token.unit}`);
+  console.log("Use it as collateral in an offer:");
+  console.log(
+    `  npx tsx src/cli.ts offer 50000000 55000000 86400000 ${token.unit} ${quantity}`,
+  );
+}
+
 async function latchCommand(command: string, args: string[]): Promise<void> {
   const { latch, wallet, provider } = await connectLatch();
   const address = await wallet.getChangeAddress();
@@ -267,8 +299,11 @@ async function latchCommand(command: string, args: string[]): Promise<void> {
     case "loans": {
       const loans = await latch.listLoans();
       console.log(`Latch script: ${latch.scriptAddress}`);
+      console.log(
+        `Protocol parameters: fee ${latch.fees.feeBps} bps, grace ${latch.gracePeriodMs} ms`,
+      );
       if (loans.length === 0) console.log("No offers or loans.");
-      for (const loan of loans) console.log(describeLoan(loan));
+      for (const loan of loans) console.log(describeLoan(loan, latch.gracePeriodMs));
       return;
     }
     case "offer": {
@@ -302,7 +337,11 @@ async function latchCommand(command: string, args: string[]): Promise<void> {
       if (command === "accept") {
         const { built, dueAt } = await latch.acceptOffer(utxo);
         const txHash = await submit(built, provider, address);
+        const graceDeadline = dueAt + BigInt(latch.gracePeriodMs);
         console.log(`Loan accepted; due ${new Date(Number(dueAt)).toISOString()}.`);
+        console.log(
+          `Repay until ${new Date(Number(graceDeadline)).toISOString()} (due time plus the grace period).`,
+        );
         console.log(`  tx: ${txHash}`);
         console.log(`Repay it with:  npx tsx src/cli.ts repay ${txHash}#0`);
         return;
@@ -358,6 +397,9 @@ async function main(): Promise<void> {
       }
       await redeem(args[0]!);
       break;
+    case "mint-demo-token":
+      await mintDemoTokenCommand(args);
+      break;
     case "loans":
     case "offer":
     case "accept":
@@ -370,7 +412,7 @@ async function main(): Promise<void> {
       throw new Error(
         `Unknown command "${command}". ` +
           "Use: status | settings-init | pause | unpause | create | redeem | " +
-          "loans | offer | accept | repay | claim | cancel",
+          "mint-demo-token | loans | offer | accept | repay | claim | cancel",
       );
   }
 }

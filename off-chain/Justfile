@@ -71,17 +71,21 @@ offer principal repayment duration_ms collateral_unit quantity: _install
 accept ref: _install
     npx tsx src/cli.ts accept {{ref}}
 
-# Repay an active loan before its due time and recover the collateral.
+# Repay an active loan before its due time (or within the grace window) and recover the collateral.
 repay ref: _install
     npx tsx src/cli.ts repay {{ref}}
 
-# Claim the collateral of a loan that was not repaid by its due time.
+# Claim the collateral of a loan that was not repaid by the end of its grace period.
 claim ref: _install
     npx tsx src/cli.ts claim {{ref}}
 
 # Withdraw an offer nobody accepted.
 cancel ref: _install
     npx tsx src/cli.ts cancel {{ref}}
+
+# Demo helper (NOT part of the Latch protocol): mint <quantity> of a throwaway native token for collateral and print its unit.
+mint-demo-token quantity="1000": _install
+    npx tsx src/cli.ts mint-demo-token {{quantity}}
 
 clean:
     @rm -rf node_modules dist

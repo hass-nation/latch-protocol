@@ -1,11 +1,18 @@
+import type { ProtocolFees } from "latch-protocol-off-chain";
+
 import { explorerAddress, NETWORK } from "../config";
+import { shortHash, termLabel } from "../format";
 
 export function ChainDetails({
   script,
   settingsPolicy,
+  graceMs,
+  fees,
 }: {
   script: { hash: string; address: string } | null;
   settingsPolicy: string | null;
+  graceMs: number;
+  fees: ProtocolFees;
 }) {
   return (
     <section className="card">
@@ -41,11 +48,21 @@ export function ChainDetails({
       <dl className="details">
         <dt>Settings policy</dt>
         <dd className="num">{settingsPolicy ?? "not configured"}</dd>
+        <dt>Grace period</dt>
+        <dd>{termLabel(BigInt(graceMs))} after the due time</dd>
+        <dt>Protocol fee</dt>
+        <dd title={fees.treasuryKeyHash}>
+          {fees.feeBps === 0
+            ? "none (0 bps)"
+            : `${fees.feeBps} bps, treasury ${shortHash(fees.treasuryKeyHash)}`}
+        </dd>
       </dl>
 
       <p className="fine">
-        The validator is parameterised by the Settings policy and token name, so a different
-        Settings instance gives a different script address.
+        The validator is parameterised by the Settings policy and token name, the treasury key
+        hash, the fee in basis points and the grace period. Changing any of them gives a different
+        script address. When the fee is on, the borrower pays at least 1 ADA as a separate treasury
+        output.
       </p>
     </section>
   );
