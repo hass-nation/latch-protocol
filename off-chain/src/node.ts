@@ -10,7 +10,13 @@ import {
 } from "@meshsdk/core";
 
 import { GiftCardContract } from "./contract.js";
-import { LatchContract } from "./latch.js";
+import {
+  DEFAULT_GRACE_PERIOD_MS,
+  LatchContract,
+  MAX_FEE_BPS,
+  MAX_GRACE_PERIOD_MS,
+  type ProtocolFees,
+} from "./latch.js";
 import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
 
 // Node-only helpers: reading configuration from the environment, persisting the
@@ -229,10 +235,60 @@ export async function createGiftCardContractFromEnv(options: {
   return { contract, settings, wallet, provider };
 }
 
+const HASH28 = /^[0-9a-f]{56}$/;
+const ZERO_KEY_HASH = "00".repeat(28);
+
+/**
+ * Protocol fee parameters from the environment. They are applied to the
+ * validator, so they change the script address: the frontend and the deployed
+ * script must use the same values.
+ *
+ *   PROTOCOL_FEE_BPS   whole number 0..MAX_FEE_BPS (default 0, no fee)
+ *   TREASURY_KEY_HASH  56-char hex key hash; required when PROTOCOL_FEE_BPS > 0
+ */
+export function loadProtocolFees(source: NodeJS.ProcessEnv = process.env): ProtocolFees {
+  const rawBps = (source.PROTOCOL_FEE_BPS ?? "").trim() || "0";
+  if (!/^\d+$/.test(rawBps)) {
+    throw new Error(`PROTOCOL_FEE_BPS must be a whole number from 0 to ${MAX_FEE_BPS}.`);
+  }
+  const feeBps = Number(rawBps);
+  if (!Number.isSafeInteger(feeBps) || feeBps < 0 || feeBps > MAX_FEE_BPS) {
+    throw new Error(`PROTOCOL_FEE_BPS must be a whole number from 0 to ${MAX_FEE_BPS}.`);
+  }
+  const treasury = (source.TREASURY_KEY_HASH ?? "").trim().toLowerCase();
+  if (treasury !== "" && !HASH28.test(treasury)) {
+    throw new Error("TREASURY_KEY_HASH must be a 56-character hex key hash.");
+  }
+  if (treasury === "" && feeBps > 0) {
+    throw new Error("TREASURY_KEY_HASH is required when PROTOCOL_FEE_BPS is greater than 0.");
+  }
+  return { treasuryKeyHash: treasury === "" ? ZERO_KEY_HASH : treasury, feeBps };
+}
+
+/**
+ * Grace period in milliseconds from the environment: GRACE_PERIOD_MS, default
+ * one hour. It is applied to the validator too, so it changes the script
+ * address and must match the deployed script and the frontend.
+ */
+export function loadGracePeriodMs(source: NodeJS.ProcessEnv = process.env): number {
+  const raw = (source.GRACE_PERIOD_MS ?? "").trim() || String(DEFAULT_GRACE_PERIOD_MS);
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`GRACE_PERIOD_MS must be a whole number of milliseconds from 0 to ${MAX_GRACE_PERIOD_MS}.`);
+  }
+  const gracePeriodMs = Number(raw);
+  if (!Number.isSafeInteger(gracePeriodMs) || gracePeriodMs < 0 || gracePeriodMs > MAX_GRACE_PERIOD_MS) {
+    throw new Error(`GRACE_PERIOD_MS must be a whole number of milliseconds from 0 to ${MAX_GRACE_PERIOD_MS}.`);
+  }
+  return gracePeriodMs;
+}
+
 /**
  * Wire up the provider, the wallet, and a LatchContract gated by the Settings
  * instance in `deployment`. Backend convenience; a frontend constructs
  * LatchContract directly with its own wallet and provider.
+ *
+ * The fee and grace parameters are read from PROTOCOL_FEE_BPS,
+ * TREASURY_KEY_HASH and GRACE_PERIOD_MS (see ../.env.example).
  */
 export async function createLatchContractFromEnv(options: {
   env: GiftCardEnv;
@@ -242,7 +298,14 @@ export async function createLatchContractFromEnv(options: {
   const { wallet, provider } = await createWalletFromEnv(env);
   const network = await resolveNetwork(env, provider);
   const settings = new ProtocolSettings({ provider, wallet, network, deployment });
-  const latch = new LatchContract({ provider, network, wallet, settings: settings.ref });
+  const latch = new LatchContract({
+    provider,
+    network,
+    wallet,
+    settings: settings.ref,
+    protocolFees: loadProtocolFees(),
+    gracePeriodMs: loadGracePeriodMs(),
+  });
   return { latch, wallet, provider };
 }
 

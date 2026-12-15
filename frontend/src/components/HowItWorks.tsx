@@ -18,7 +18,7 @@ export function HowItWorks() {
             <strong>Accept</strong>
             <p>
               A borrower locks the collateral, receives the ADA, and the loan is recorded with a
-              due time.
+              due time and a grace window.
             </p>
           </div>
         </li>
@@ -26,20 +26,26 @@ export function HowItWorks() {
           <span>03</span>
           <div>
             <strong>Repay</strong>
-            <p>Before the due time, the borrower pays the lender and recovers the collateral.</p>
+            <p>
+              Before the due time, or during the grace window after it, the borrower pays the lender
+              (plus any protocol fee) and recovers the collateral.
+            </p>
           </div>
         </li>
         <li>
           <span>04</span>
           <div>
             <strong>Default</strong>
-            <p>After the due time, the lender claims the collateral. Repayment is closed.</p>
+            <p>
+              After the due time and the grace window, the lender claims the collateral. Repayment
+              is closed.
+            </p>
           </div>
         </li>
       </ol>
       <p className="fine">
-        The emergency pause blocks new acceptances only. Repayment and default claims stay open,
-        so a pause cannot trap a borrower's collateral.
+        The emergency pause blocks new acceptances only. Repayment, default claims and cancellation
+        stay open, so a pause cannot trap a borrower's collateral.
       </p>
     </section>
   );

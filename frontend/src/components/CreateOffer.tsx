@@ -1,12 +1,16 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   impliedApr,
   LatchError,
+  protocolFee,
+  totalRepayment,
   validateTerms,
   type CreateOfferInput,
 } from "latch-protocol-off-chain";
 
-import { formatAda, parseAda } from "../format";
+import { lookupAssetMeta, type AssetMeta } from "../assetMeta";
+import { FEE_BPS, SAMPLE_MODE } from "../config";
+import { assetMetaLabel, assetSymbol, formatAda, parseAda } from "../format";
 import type { Session } from "../wallet";
 
 const DAY_MS = 86_400_000;
@@ -31,9 +35,38 @@ export function CreateOffer({
     quantity: "1000",
   });
   const [error, setError] = useState<string | null>(null);
+  const [lookedUp, setLookedUp] = useState<{ unit: string; meta: AssetMeta | null } | null>(null);
 
   const set = (field: keyof typeof form) => (value: string) =>
     setForm((current) => ({ ...current, [field]: value }));
+
+  const policy = form.policy.trim().toLowerCase();
+  const name = form.name.trim().toLowerCase();
+  const validPolicy = /^[0-9a-f]{56}$/.test(policy);
+  const validName = /^([0-9a-f]{2})*$/.test(name) && name.length <= 64;
+  const formUnit = validPolicy && validName ? policy + name : null;
+
+  // Show what the collateral asset is (ticker, decimals) when metadata exists.
+  // This is display-only; the raw policy id and asset name are what go on chain.
+  useEffect(() => {
+    if (SAMPLE_MODE || formUnit === null) {
+      setLookedUp(null);
+      return;
+    }
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void lookupAssetMeta(formUnit).then((meta) => {
+        if (live) setLookedUp({ unit: formUnit, meta });
+      });
+    }, 400);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [formUnit]);
+
+  const metaReady = lookedUp !== null && formUnit !== null && lookedUp.unit === formUnit;
+  const formMeta = metaReady ? lookedUp.meta : null;
 
   const preview = useMemo(() => {
     try {
@@ -48,6 +81,8 @@ export function CreateOffer({
         repayment,
         durationMs,
         apr: Number.isFinite(apr) ? apr : null,
+        fee: protocolFee(repayment, FEE_BPS),
+        total: totalRepayment(repayment, FEE_BPS),
       };
     } catch {
       return null;
@@ -69,12 +104,12 @@ export function CreateOffer({
       }
       const durationMs = BigInt(Math.round(days * DAY_MS));
 
-      const policy = form.policy.trim().toLowerCase();
-      if (!/^[0-9a-f]{56}$/.test(policy)) {
+      const assetPolicy = form.policy.trim().toLowerCase();
+      if (!/^[0-9a-f]{56}$/.test(assetPolicy)) {
         throw new Error("The collateral policy id is 56 hex characters. ADA cannot be collateral.");
       }
-      const name = form.name.trim().toLowerCase();
-      if (!/^([0-9a-f]{2})*$/.test(name) || name.length > 64) {
+      const assetNameHex = form.name.trim().toLowerCase();
+      if (!/^([0-9a-f]{2})*$/.test(assetNameHex) || assetNameHex.length > 64) {
         throw new Error("The asset name must be hex, at most 32 bytes (or empty).");
       }
       let quantity: bigint;
@@ -89,11 +124,12 @@ export function CreateOffer({
       validateTerms({
         offerId: "00",
         lender: session.keyHash,
+        lenderStake: session.stakeKeyHash,
         principal,
         repayment,
         durationMs,
-        collateralPolicy: policy,
-        collateralName: name,
+        collateralPolicy: assetPolicy,
+        collateralName: assetNameHex,
         collateralQuantity: quantity,
       });
 
@@ -101,7 +137,7 @@ export function CreateOffer({
         principal,
         repayment,
         durationMs,
-        collateralUnit: policy + name,
+        collateralUnit: assetPolicy + assetNameHex,
         collateralQuantity: quantity,
       });
     } catch (problem) {
@@ -123,7 +159,8 @@ export function CreateOffer({
       </header>
       <p className="card-note">
         You escrow the principal at the script. A borrower locks the collateral you name, and
-        repays you by the due time or forfeits it.
+        repays you by the due time or within the grace window; after the grace window you can claim
+        the collateral.
       </p>
 
       <div className="fields">
@@ -186,16 +223,35 @@ export function CreateOffer({
         />
       </label>
 
+      {!SAMPLE_MODE && formUnit !== null && metaReady ? (
+        formMeta !== null ? (
+          <p className="fine">
+            Asset metadata: {assetMetaLabel(formMeta) ?? assetSymbol(name, formMeta)}. The raw unit
+            stays on chain.
+          </p>
+        ) : (
+          <p className="fine">
+            No asset metadata found for this unit. The raw policy id and asset name stay on chain.
+          </p>
+        )
+      ) : null}
+
       {preview ? (
         <p className="preview">
-          Borrower repays <strong>{formatAda(preview.repayment)} ADA</strong> for{" "}
-          <strong>{formatAda(preview.principal)} ADA</strong> after{" "}
-          <strong>{form.days} days</strong>
+          Borrower repays <strong>{formatAda(preview.total)} ADA</strong> in total for{" "}
+          <strong>{formatAda(preview.principal)} ADA</strong> after <strong>{form.days} days</strong>
           {preview.apr !== null ? (
             <>
               {" "}
               · <strong>{preview.apr.toFixed(1)}% APR</strong> (annualised)
             </>
+          ) : null}
+          {preview.fee > 0n ? (
+            <span className="preview-line">
+              Lender receives {formatAda(preview.repayment)} ADA; the borrower also pays a{" "}
+              {formatAda(preview.fee)} ADA protocol fee ({FEE_BPS} bps, at least 1 ADA when the fee
+              is on).
+            </span>
           ) : null}
         </p>
       ) : null}

@@ -2,6 +2,8 @@ import type { UTxO } from "@meshsdk/core";
 import { impliedApr } from "latch-protocol-off-chain";
 import type { LoanTerms } from "latch-protocol-off-chain";
 
+import type { AssetMeta } from "./assetMeta";
+
 const LOVELACE = 1_000_000n;
 
 /** Parse a decimal ADA string into lovelace, without floating-point rounding. */
@@ -46,9 +48,46 @@ export function assetName(nameHex: string): string {
   return nameHex.length > 10 ? `${nameHex.slice(0, 10)}…` : nameHex;
 }
 
-/** "1000 TOKEN" - token quantities are whole numbers, not ADA. */
-export function collateralLabel(terms: LoanTerms): string {
-  return `${terms.collateralQuantity.toString()} ${assetName(terms.collateralName)}`;
+function groupThousands(digits: string): string {
+  return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/**
+ * Format a token quantity exactly with its metadata decimals, without floating
+ * point. Unknown decimals means the raw integer quantity, which is what the
+ * chain stores.
+ */
+export function formatQuantity(quantity: bigint, decimals: number | null): string {
+  if (decimals === null || decimals === 0) return groupThousands(quantity.toString());
+  const negative = quantity < 0n;
+  const absolute = negative ? -quantity : quantity;
+  const scale = 10n ** BigInt(decimals);
+  const whole = absolute / scale;
+  const fraction = (absolute % scale)
+    .toString()
+    .padStart(decimals, "0")
+    .replace(/0+$/, "");
+  const formatted = fraction === "" ? groupThousands(whole.toString()) : `${groupThousands(whole.toString())}.${fraction}`;
+  return negative ? `-${formatted}` : formatted;
+}
+
+/** The collateral symbol to show: ticker, then name, then the on-chain name. */
+export function assetSymbol(nameHex: string, meta: AssetMeta | null = null): string {
+  return meta?.ticker ?? meta?.name ?? assetName(nameHex);
+}
+
+/** "1,000 TOKEN" - the quantity formatted with decimals when metadata knows them. */
+export function assetAmountLabel(
+  quantity: bigint,
+  nameHex: string,
+  meta: AssetMeta | null = null,
+): string {
+  return `${formatQuantity(quantity, meta?.decimals ?? null)} ${assetSymbol(nameHex, meta)}`;
+}
+
+/** "1000 TOKEN" with any known ticker/decimals folded in. */
+export function collateralLabel(terms: LoanTerms, meta: AssetMeta | null = null): string {
+  return assetAmountLabel(terms.collateralQuantity, terms.collateralName, meta);
 }
 
 /**
@@ -57,6 +96,16 @@ export function collateralLabel(terms: LoanTerms): string {
  */
 export function collateralUnitLabel(terms: LoanTerms): string {
   return `${shortHash(terms.collateralPolicy, 6)}.${assetName(terms.collateralName)}`;
+}
+
+/** "TOKEN · 6 decimals" when metadata is known, else null. */
+export function assetMetaLabel(meta: AssetMeta | null): string | null {
+  if (meta === null) return null;
+  const parts: string[] = [];
+  const symbol = meta.ticker ?? meta.name;
+  if (symbol !== null) parts.push(symbol);
+  if (meta.decimals !== null) parts.push(`${meta.decimals} decimals`);
+  return parts.length === 0 ? null : parts.join(" · ");
 }
 
 export function lovelaceOf(utxo: UTxO): bigint {
@@ -92,14 +141,45 @@ export function dueTimeLabel(dueAt: bigint): string {
   });
 }
 
-/** "6 days left" or "3 h late". */
-export function remainingLabel(dueAt: bigint, now = Date.now()): string {
-  const ms = Number(dueAt) - now;
-  if (ms <= 0) return `${relative(-ms)} late`;
-  return `${relative(ms)} left`;
+/** Short date plus local time, for a deadline that can land on the due date. */
+export function shortDateTimeLabel(at: bigint): string {
+  return new Date(Number(at)).toLocaleString(undefined, {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export type LoanPhase = "term" | "grace" | "claimable";
+
+export type LoanClock = {
+  phase: LoanPhase;
+  /** Milliseconds until the due time (term) or until grace ends (grace); 0 after. */
+  remainingMs: number;
+  /** Short status text for the card: term left, grace left, or past grace. */
+  status: string;
+};
+
+/** Where a loan sits relative to its due time and the grace window. */
+export function loanClock(dueAt: bigint, graceMs: number, now = Date.now()): LoanClock {
+  const due = Number(dueAt);
+  const graceEnd = due + graceMs;
+  if (now < due) {
+    return { phase: "term", remainingMs: due - now, status: `${relative(due - now)} left` };
+  }
+  if (now < graceEnd) {
+    return {
+      phase: "grace",
+      remainingMs: graceEnd - now,
+      status: `grace: ${relative(graceEnd - now)} left`,
+    };
+  }
+  return { phase: "claimable", remainingMs: 0, status: `${relative(now - graceEnd)} past grace` };
 }
 
 function relative(ms: number): string {
+  if (ms < 60_000) return "<1 min";
   const minutes = Math.round(ms / 60_000);
   if (minutes < 60) return `${minutes} min`;
   const hours = Math.round(minutes / 60);

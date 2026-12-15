@@ -37,5 +37,15 @@ dev: _install _deps
 preview: build
     npm run preview
 
+# Build with a same-origin Blockfrost proxy and serve dist/ through it, so the
+# provider key stays on the server and the browser bundle has none. Needs
+# BLOCKFROST_PROJECT_ID in the shell; the app's VITE_* values still come from
+# .env.local, except VITE_BLOCKFROST_PROJECT_ID which is cleared for this build.
+# Long-running: Ctrl-C to stop.
+serve-demo: _install _deps
+    @test -n "$BLOCKFROST_PROJECT_ID" || (echo "Set BLOCKFROST_PROJECT_ID in the shell first (it stays on the server)." && exit 1)
+    VITE_BLOCKFROST_BASE_URL=/api/blockfrost/ VITE_BLOCKFROST_PROJECT_ID= npm run --silent build
+    node serve-demo.mjs
+
 clean:
     @rm -rf node_modules dist

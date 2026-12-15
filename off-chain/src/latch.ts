@@ -49,15 +49,43 @@ export const MAX_DURATION_MS = 2_592_000_000;
 /** How long an accept or repay transaction stays valid by default: 10 minutes. */
 export const DEFAULT_TTL_MS = 600_000;
 
+/**
+ * Widest validity window an Accept transaction may use: 15 minutes. The
+ * borrower controls the transaction's upper bound, which anchors `due_at`, so
+ * the validator caps the window to keep the due date near the acceptance time.
+ */
+export const MAX_ACCEPT_WINDOW_MS = 900_000;
+
+/**
+ * Gap between the due time and the start of default claims, by default: one
+ * hour. Repayment stays open during the grace period.
+ */
+export const DEFAULT_GRACE_PERIOD_MS = 3_600_000;
+
+/** Longest grace period the validator parameters allow: 7 days, in ms. */
+export const MAX_GRACE_PERIOD_MS = 604_800_000;
+
+/** Highest protocol fee, in basis points of the repayment: 10%. */
+export const MAX_FEE_BPS = 1_000;
+
+/**
+ * Smallest treasury payment the builder makes when the fee is on: 1 ADA. The
+ * validator asks for bottom-up basis points; a separate treasury output must
+ * still hold the ledger's minimum ADA, so small loans pay this floor instead.
+ */
+export const MIN_FEE_LOVELACE = 1_000_000n;
+
 /** Immutable loan economics, shared by the Offer and Active states. */
 export type LoanTerms = {
   /** Hex identifier of the offer, unique per lender. */
   offerId: string;
   /** Payment key hash of the lender. */
   lender: string;
+  /** Optional key stake credential hash of the lender, or null. */
+  lenderStake: string | null;
   /** Lovelace lent. */
   principal: bigint;
-  /** Lovelace the borrower must pay back. */
+  /** Lovelace the borrower must pay back to the lender. */
   repayment: bigint;
   /** Loan term, counted from the accept transaction's upper validity bound. */
   durationMs: bigint;
@@ -74,9 +102,24 @@ export type LoanDatum =
 /** A Latch UTxO with its decoded datum. */
 export type LoanUtxo = { utxo: UTxO; datum: LoanDatum };
 
+/** Protocol fee parameters applied to the validator at deployment. */
+export type ProtocolFees = {
+  /** Payment key hash that receives the fee on repayment. */
+  treasuryKeyHash: string;
+  /** Fee in basis points of the repayment (0 to MAX_FEE_BPS). */
+  feeBps: number;
+};
+
+/** No fee and a placeholder treasury: the defaults when none are configured. */
+export const DEFAULT_PROTOCOL_FEES: ProtocolFees = {
+  treasuryKeyHash: "00".repeat(28),
+  feeBps: 0,
+};
+
 export type LatchErrorCode =
   | "NO_BLUEPRINT"
   | "INVALID_TERMS"
+  | "INVALID_PARAMS"
   | "NOT_A_LATCH_UTXO"
   | "WRONG_STATE"
   | "WRONG_SIGNER"
@@ -100,12 +143,22 @@ export class LatchError extends Error {
 // Encoding. Constructor indices follow the Aiken type declarations:
 //   LoanDatum: Offer = 0, Active = 1
 //   Action:    Accept = 0, Repay = 1, ClaimDefault = 2, CancelOffer = 3
+//   Option:    Some = 0, None = 1
 // ---------------------------------------------------------------------------
+
+/**
+ * Encode the Aiken `Option<VerificationKeyHash>` of the lender stake field.
+ * Aiken's Option is `Constr 0 [x]` for Some(x) and `Constr 1 []` for None.
+ */
+function optionData(value: string | null): Data {
+  return value === null ? mConStr1([]) : mConStr0([value]);
+}
 
 export function termsToData(terms: LoanTerms): Data {
   return mConStr0([
     terms.offerId,
     terms.lender,
+    optionData(terms.lenderStake),
     terms.principal,
     terms.repayment,
     terms.durationMs,
@@ -152,18 +205,32 @@ function intOf(value: PlutusJson | undefined): bigint {
   return BigInt(value.int);
 }
 
+/** Decode an Aiken `Option<ByteArray>` field: Some is 0 with one field, None is 1 with none. */
+function optionOf(value: PlutusJson | undefined): string | null {
+  const index = Number(value?.constructor);
+  if (index === 0) {
+    const f = constrOf(value, 1);
+    if (f !== null) return bytesOf(f[0]);
+  }
+  if (index === 1) {
+    if (constrOf(value, 0) !== null) return null;
+  }
+  throw new Error("bad Option");
+}
+
 function decodeTerms(value: PlutusJson | undefined): LoanTerms {
-  const f = constrOf(value, 8);
+  const f = constrOf(value, 9);
   if (f === null || Number(value!.constructor) !== 0) throw new Error("bad LoanTerms");
   return {
     offerId: bytesOf(f[0]),
     lender: bytesOf(f[1]),
-    principal: intOf(f[2]),
-    repayment: intOf(f[3]),
-    durationMs: intOf(f[4]),
-    collateralPolicy: bytesOf(f[5]),
-    collateralName: bytesOf(f[6]),
-    collateralQuantity: intOf(f[7]),
+    lenderStake: optionOf(f[2]),
+    principal: intOf(f[3]),
+    repayment: intOf(f[4]),
+    durationMs: intOf(f[5]),
+    collateralPolicy: bytesOf(f[6]),
+    collateralName: bytesOf(f[7]),
+    collateralQuantity: intOf(f[8]),
   };
 }
 
@@ -206,6 +273,8 @@ export function validateTerms(terms: LoanTerms): void {
   if (!HEX.test(terms.offerId) || terms.offerId.length === 0 || terms.offerId.length > 64)
     problems.push("offerId must be 1-32 bytes of hex");
   if (!HASH28.test(terms.lender)) problems.push("lender must be a 28-byte key hash");
+  if (terms.lenderStake !== null && !HASH28.test(terms.lenderStake))
+    problems.push("lenderStake must be a 28-byte key hash or null");
   if (terms.principal <= 0n) problems.push("principal must be positive");
   if (terms.repayment < terms.principal)
     problems.push("repayment must be at least the principal");
@@ -222,8 +291,27 @@ export function validateTerms(terms: LoanTerms): void {
 }
 
 /**
+ * The protocol fee the builder charges on a repayment of `repayment` lovelace:
+ * `feeBps` basis points, rounded down, with a 1 ADA floor when the fee is on.
+ * The floor keeps the treasury output at or above the ledger's minimum UTxO;
+ * the validator only requires the basis-point amount, so paying the floor
+ * always passes. Returns 0n when `feeBps` is 0.
+ */
+export function protocolFee(repayment: bigint, feeBps: number): bigint {
+  if (feeBps === 0) return 0n;
+  const scaled = (repayment * BigInt(feeBps)) / 10_000n;
+  return scaled > MIN_FEE_LOVELACE ? scaled : MIN_FEE_LOVELACE;
+}
+
+/** What the borrower pays on repayment: the repayment plus the protocol fee. */
+export function totalRepayment(repayment: bigint, feeBps: number): bigint {
+  return repayment + protocolFee(repayment, feeBps);
+}
+
+/**
  * Simple interest implied by the terms, as an annual percentage: the spread
- * over the principal, scaled from the loan term to 365 days.
+ * over the principal, scaled from the loan term to 365 days. The protocol fee
+ * is not part of this figure: it goes to the treasury, not the lender.
  */
 export function impliedApr(terms: Pick<LoanTerms, "principal" | "repayment" | "durationMs">): number {
   const spread = Number(terms.repayment - terms.principal) / Number(terms.principal);
@@ -272,6 +360,17 @@ export type LatchContractInput = {
   /** The Settings instance whose pause flag gates acceptance. */
   settings: SettingsRef;
   /**
+   * Protocol fee parameters applied to the validator. The defaults are no fee
+   * (0 bps) and an all-zero treasury key hash. Changing them changes the script
+   * address, so the frontend, CLI and deployment must use the same values.
+   */
+  protocolFees?: ProtocolFees;
+  /**
+   * Grace period in milliseconds after the due time (0 to MAX_GRACE_PERIOD_MS).
+   * The default is one hour. Changing it changes the script address too.
+   */
+  gracePeriodMs?: number;
+  /**
    * Builder options to use in place of reading them from the provider, such as
    * `params` and `costModels` for an offline build. Mainly for tests.
    */
@@ -302,6 +401,10 @@ export class LatchContract {
   readonly scriptHash: string;
   /** The enterprise address offers are posted to. */
   readonly scriptAddress: string;
+  /** The protocol fee parameters applied to the validator. */
+  readonly fees: ProtocolFees;
+  /** The grace period after the due time, in milliseconds. */
+  readonly gracePeriodMs: number;
 
   constructor(input: LatchContractInput) {
     this.input = input;
@@ -310,6 +413,31 @@ export class LatchContract {
       provider: input.provider,
       ...input.builderOptions,
     });
+
+    const fees = input.protocolFees ?? DEFAULT_PROTOCOL_FEES;
+    const gracePeriodMs = input.gracePeriodMs ?? DEFAULT_GRACE_PERIOD_MS;
+    if (!Number.isSafeInteger(fees.feeBps) || fees.feeBps < 0 || fees.feeBps > MAX_FEE_BPS) {
+      throw new LatchError(
+        "INVALID_PARAMS",
+        `feeBps must be a whole number from 0 to ${MAX_FEE_BPS}.`,
+      );
+    }
+    if (!HASH28.test(fees.treasuryKeyHash)) {
+      throw new LatchError("INVALID_PARAMS", "treasuryKeyHash must be a 28-byte hex key hash.");
+    }
+    if (
+      !Number.isSafeInteger(gracePeriodMs) ||
+      gracePeriodMs < 0 ||
+      gracePeriodMs > MAX_GRACE_PERIOD_MS
+    ) {
+      throw new LatchError(
+        "INVALID_PARAMS",
+        `gracePeriodMs must be a whole number from 0 to ${MAX_GRACE_PERIOD_MS}.`,
+      );
+    }
+    this.fees = { treasuryKeyHash: fees.treasuryKeyHash, feeBps: fees.feeBps };
+    this.gracePeriodMs = gracePeriodMs;
+
     let code = input.compiledCode;
     if (code === undefined) {
       if (bundledBlueprint === null) {
@@ -324,6 +452,9 @@ export class LatchContract {
     this.scriptCbor = applyParamsToScript(code, [
       input.settings.policyId,
       input.settings.tokenName,
+      this.fees.treasuryKeyHash,
+      this.fees.feeBps,
+      this.gracePeriodMs,
     ]);
     this.scriptHash = resolveScriptHash(this.scriptCbor, LANGUAGE_VERSION);
     this.scriptAddress = this.builder.scriptAddress({
@@ -340,22 +471,35 @@ export class LatchContract {
     return this.input.now ? this.input.now() : chainTime(this.input.provider);
   }
 
-  /** The payer's change address and the payment key hash behind it. */
-  private async signer(): Promise<{ address: string; keyHash: string }> {
+  /** The payer's change address, payment key hash and optional key stake hash. */
+  private async signer(): Promise<{
+    address: string;
+    keyHash: string;
+    stakeKeyHash: string | null;
+  }> {
     const { changeAddress } = await this.builder.readPayer(this.input.wallet);
-    const { pubKeyHash } = deserializeAddress(changeAddress);
+    const { pubKeyHash, stakeCredentialHash } = deserializeAddress(changeAddress);
     if (!pubKeyHash) {
       throw new LatchError(
         "WRONG_SIGNER",
         "The wallet's change address has no payment key; Latch needs a key-based wallet.",
       );
     }
-    return { address: changeAddress, keyHash: pubKeyHash };
+    // Only a key stake credential can be recorded in the terms. An enterprise
+    // address returns an empty string; a script stake credential is not stored.
+    const stakeKeyHash = HASH28.test(stakeCredentialHash ?? "") ? stakeCredentialHash : null;
+    return { address: changeAddress, keyHash: pubKeyHash, stakeKeyHash };
   }
 
-  /** An enterprise address for a payment key hash, on this network. */
-  addressOfKey(keyHash: string): string {
-    return serializeAddressObj(pubKeyAddress(keyHash), networkIdOf(this.input.network));
+  /**
+   * An address for a payment key hash on this network: a base address carrying
+   * the stake credential when one is given, else the enterprise address.
+   */
+  addressOfKey(keyHash: string, stakeKeyHash: string | null = null): string {
+    return serializeAddressObj(
+      pubKeyAddress(keyHash, stakeKeyHash ?? undefined),
+      networkIdOf(this.input.network),
+    );
   }
 
   private build(parts: Parameters<TxBuilder["build"]>[0]): Promise<BuiltTx> {
@@ -396,7 +540,9 @@ export class LatchContract {
 
   /**
    * Post an offer: lock `principal` lovelace at the script with the terms in an
-   * inline datum. The wallet's payment key becomes the lender.
+   * inline datum. The wallet's payment key becomes the lender, and its key
+   * stake credential (when the change address has one) is recorded so repayment
+   * can return to a delegated address.
    */
   createOffer = async (offer: CreateOfferInput): Promise<{ built: BuiltTx; terms: LoanTerms }> => {
     const lender = await this.signer();
@@ -409,6 +555,7 @@ export class LatchContract {
     const terms: LoanTerms = {
       offerId: offer.offerId ?? randomOfferId(),
       lender: lender.keyHash,
+      lenderStake: lender.stakeKeyHash,
       principal: offer.principal,
       repayment: offer.repayment,
       durationMs: offer.durationMs,
@@ -432,8 +579,9 @@ export class LatchContract {
   /**
    * Accept an offer: lock the collateral in an Active continuation, take the
    * principal, and record the wallet's payment key as the borrower. The loan is
-   * due `durationMs` after this transaction's upper validity bound, which is
-   * `ttlMs` from now, rounded down to a slot start.
+   * due `durationMs` after the transaction's upper validity bound. Both validity
+   * bounds are set: the transaction is valid from the current slot to the start
+   * of the slot `ttlMs` ahead (at most 15 minutes ahead, by default 10).
    */
   acceptOffer = async (
     offerUtxo: UTxO,
@@ -448,6 +596,13 @@ export class LatchContract {
     if (lovelaceOf(offerUtxo) < terms.principal) {
       throw new LatchError("UNDERFUNDED", "The offer holds less ADA than its principal.");
     }
+    const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_ACCEPT_WINDOW_MS) {
+      throw new LatchError(
+        "INVALID_PARAMS",
+        `ttlMs must be a whole number from 1 to ${MAX_ACCEPT_WINDOW_MS} ms (15 minutes).`,
+      );
+    }
     const settingsUtxo = await this.settingsUtxo();
     if (decodeSettings(settingsUtxo.output.plutusData!).state.paused) {
       throw new LatchError(
@@ -459,9 +614,17 @@ export class LatchContract {
 
     // The validator sets due_at from the upper bound it sees, which is the start
     // of the slot `invalidHereafter`; take that slot explicitly so the datum
-    // carries exactly that time.
+    // carries exactly that time. The lower bound is the current slot, so the
+    // validator's 15-minute window check sees a finite, short interval.
     const now = await this.now();
-    const slot = this.builder.slotAt(now + (options.ttlMs ?? DEFAULT_TTL_MS));
+    const fromSlot = this.builder.slotAt(now);
+    const slot = this.builder.slotAt(now + ttlMs);
+    if (slot <= fromSlot) {
+      throw new LatchError(
+        "INVALID_PARAMS",
+        "ttlMs is shorter than one slot; use at least 1000 ms on a one-second network.",
+      );
+    }
     const acceptUntil = BigInt(this.builder.timeAt(slot));
     const dueAt = acceptUntil + terms.durationMs;
 
@@ -489,14 +652,16 @@ export class LatchContract {
         label: "principal",
       }),
       guard.pubKey({ keyHash: borrower.keyHash, label: "borrower" }),
-      validity({ invalidHereafter: slot }),
+      validity({ invalidBefore: fromSlot, invalidHereafter: slot }),
     ]);
     return { built, dueAt };
   };
 
   /**
-   * Repay an active loan before it is due: pay the repayment to the lender and
-   * take the collateral back. The wallet must be the recorded borrower.
+   * Repay an active loan: pay the lender (to the recorded stake credential when
+   * there is one), pay the protocol fee to the treasury when the fee is on, and
+   * take the collateral back. The wallet must be the recorded borrower. The
+   * validity interval stays strictly before due time plus the grace period.
    */
   repay = async (activeUtxo: UTxO, options: { ttlMs?: number } = {}): Promise<BuiltTx> => {
     const datum = this.readLoan(activeUtxo);
@@ -507,14 +672,36 @@ export class LatchContract {
     if (borrower.keyHash !== datum.borrower) {
       throw new LatchError("WRONG_SIGNER", "Only the borrower who accepted this loan can repay it.");
     }
-    const now = await this.now();
-    // The upper bound must not pass the due time; one slot of margin keeps the
-    // transaction submittable.
-    const until = Math.min(now + (options.ttlMs ?? DEFAULT_TTL_MS), Number(datum.dueAt));
-    if (this.builder.slotAt(until) <= this.builder.slotAt(now)) {
-      throw new LatchError("PAST_DUE", "The loan is due; it can no longer be repaid.");
+    if (
+      options.ttlMs !== undefined &&
+      (!Number.isSafeInteger(options.ttlMs) || options.ttlMs <= 0)
+    ) {
+      throw new LatchError("INVALID_PARAMS", "ttlMs must be a positive whole number of milliseconds.");
     }
+    const now = await this.now();
     const { terms } = datum;
+    // The validator requires the whole interval strictly before due + grace.
+    // One millisecond of margin keeps the slot at or before the deadline from
+    // landing on it; the slot rounding only moves the bound earlier.
+    const graceDeadline = datum.dueAt + BigInt(this.gracePeriodMs);
+    const until = Math.min(now + (options.ttlMs ?? DEFAULT_TTL_MS), Number(graceDeadline) - 1);
+    if (this.builder.slotAt(until) <= this.builder.slotAt(now)) {
+      throw new LatchError(
+        "PAST_DUE",
+        "The grace period has ended; this loan can no longer be repaid.",
+      );
+    }
+    const fee = protocolFee(terms.repayment, this.fees.feeBps);
+    const feeOutput =
+      fee > 0n
+        ? [
+            output({
+              address: this.addressOfKey(this.fees.treasuryKeyHash),
+              value: { lovelace: fee },
+              label: "fee",
+            }),
+          ]
+        : [];
     return this.build([
       spend.plutus({
         utxo: activeUtxo,
@@ -523,10 +710,11 @@ export class LatchContract {
         label: "loan",
       }),
       output({
-        address: this.addressOfKey(terms.lender),
+        address: this.addressOfKey(terms.lender, terms.lenderStake),
         value: { lovelace: terms.repayment },
         label: "repayment",
       }),
+      ...feeOutput,
       output({
         address: borrower.address,
         value: { [collateralUnit(terms)]: terms.collateralQuantity },
@@ -538,8 +726,8 @@ export class LatchContract {
   };
 
   /**
-   * Claim the collateral of a loan that was not repaid by its due time. The
-   * wallet must be the lender.
+   * Claim the collateral of a loan that was not repaid by the end of its grace
+   * period. The wallet must be the lender.
    */
   claimDefault = async (activeUtxo: UTxO): Promise<BuiltTx> => {
     const datum = this.readLoan(activeUtxo);
@@ -550,14 +738,15 @@ export class LatchContract {
     if (lender.keyHash !== datum.terms.lender) {
       throw new LatchError("WRONG_SIGNER", "Only the lender can claim a defaulted loan.");
     }
-    // The lower bound must be strictly after the due time; the ledger rounds
+    // The lower bound must be strictly after due + grace; the ledger rounds
     // `from` up to a slot start.
-    const from = Number(datum.dueAt) + 1;
+    const graceDeadline = datum.dueAt + BigInt(this.gracePeriodMs);
+    const from = Number(graceDeadline) + 1;
     const now = await this.now();
     if (this.builder.slotAt(from, "up") > this.builder.slotAt(now)) {
       throw new LatchError(
         "NOT_DUE",
-        `The loan is not due until ${new Date(Number(datum.dueAt)).toISOString()}.`,
+        `The loan is not due until ${new Date(Number(graceDeadline)).toISOString()} (after the grace period).`,
       );
     }
     return this.build([

@@ -12,9 +12,12 @@ import {
 } from "latch-protocol-off-chain";
 
 import {
+  BLOCKFROST_BASE_URL,
   BLOCKFROST_PROJECT_ID,
+  GRACE_MS,
   NETWORK,
   NETWORK_ID,
+  PROTOCOL_FEES,
   SETTINGS_REF,
 } from "./config";
 
@@ -25,7 +28,18 @@ import {
 let provider: BlockfrostProvider | null = null;
 
 export function chainProvider(): BlockfrostProvider {
-  if (provider === null) provider = new BlockfrostProvider(BLOCKFROST_PROJECT_ID);
+  if (provider === null) {
+    if (BLOCKFROST_BASE_URL !== "") {
+      // Mesh treats a full URL as a custom Blockfrost-compatible endpoint. A
+      // relative path (a same-origin proxy) is resolved against the page.
+      const url = /^https?:\/\//i.test(BLOCKFROST_BASE_URL)
+        ? BLOCKFROST_BASE_URL
+        : new URL(BLOCKFROST_BASE_URL, window.location.origin).toString();
+      provider = new BlockfrostProvider(url);
+    } else {
+      provider = new BlockfrostProvider(BLOCKFROST_PROJECT_ID);
+    }
+  }
   return provider;
 }
 
@@ -47,6 +61,8 @@ export function latchFor(wallet: Payer): LatchContract {
     network: NETWORK,
     wallet,
     settings: SETTINGS_REF,
+    protocolFees: PROTOCOL_FEES,
+    gracePeriodMs: GRACE_MS,
   });
 }
 
