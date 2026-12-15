@@ -196,14 +196,29 @@ export async function createWalletFromEnv(env: GiftCardEnv): Promise<{
   // 10 s), and a submit clears that cache, so the next build sees the UTxOs
   // the last one spent as gone.
   const provider = createProvider(env.provider);
+  const wallet = await createWalletFromMnemonic(env, env.mnemonic, provider);
+  return { wallet, provider };
+}
+
+/**
+ * A second mnemonic-backed wallet on the same provider object, for the second
+ * signature a 2-of-3 governance transaction needs. Sharing the provider keeps
+ * Mesh's UTxO cache consistent between the two signers.
+ */
+export async function createWalletFromMnemonic(
+  env: GiftCardEnv,
+  mnemonic: string[],
+  provider: ChainProvider,
+): Promise<MeshWallet> {
+  if (mnemonic.length === 0) throw new Error("A mnemonic is required to create a wallet.");
   const wallet = new MeshWallet({
     networkId: env.networkId,
     fetcher: provider,
     submitter: provider,
-    key: { type: "mnemonic", words: env.mnemonic },
+    key: { type: "mnemonic", words: mnemonic },
   });
   await wallet.init();
-  return { wallet, provider };
+  return wallet;
 }
 
 /**

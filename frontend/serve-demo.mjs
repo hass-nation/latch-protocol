@@ -3,7 +3,7 @@
 // hosted demo works without putting a provider key in the browser bundle.
 //
 //   VITE_BLOCKFROST_BASE_URL=/api/blockfrost/ npm run build
-//   BLOCKFROST_PROJECT_ID=preprod... PORT=4173 node serve-demo.mjs
+//   BLOCKFROST_PROJECT_ID=preprod... PORT=4173 RATE_LIMIT_PER_MINUTE=120 node serve-demo.mjs
 //
 // Requests to /api/blockfrost/* go to the Blockfrost-compatible API for
 // BLOCKFROST_NETWORK (preprod by default, or preview) with the project id
@@ -11,8 +11,12 @@
 //
 // The proxy is not a general relay: it allows only the read endpoints this
 // app uses and POST tx/submit, rejects dot segments, and caps request bodies.
-// It does not rate-limit; put it behind a host or gateway that does for a
-// public deployment.
+// It limits each client to RATE_LIMIT_PER_MINUTE proxied requests per minute
+// (default 120; set 0 to disable). The client key is the first X-Forwarded-For
+// entry when a proxy sends one, else the socket address; a client that can
+// spoof X-Forwarded-For can bypass this in-memory limiter, so a public
+// deployment should also use a host or gateway limit. The table is bounded
+// and expired entries are removed.
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
@@ -22,6 +26,15 @@ const dist = resolve(fileURLToPath(new URL("./dist/", import.meta.url)));
 const port = Number((process.env.PORT ?? "4173").trim());
 const network = (process.env.BLOCKFROST_NETWORK ?? "preprod").trim().toLowerCase();
 const projectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
+const rateLimitPerMinute = (() => {
+  const raw = (process.env.RATE_LIMIT_PER_MINUTE ?? "120").trim() || "120";
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    console.error("RATE_LIMIT_PER_MINUTE must be a non-negative whole number (0 disables the limit).");
+    process.exit(1);
+  }
+  return value;
+})();
 
 if (network !== "preprod" && network !== "preview") {
   console.error('BLOCKFROST_NETWORK must be "preprod" or "preview".');
@@ -69,6 +82,49 @@ function sendJson(res, status, body, extraHeaders = {}) {
   res.end(JSON.stringify(body));
 }
 
+// In-memory per-client limit for proxied requests. A bucket is a fixed
+// one-minute window: when the window ends the next request starts a new one.
+// Keys are evicted when expired and the map is capped so an attacker cannot
+// grow it without limit.
+const RATE_WINDOW_MS = 60_000;
+const MAX_RATE_KEYS = 10_000;
+const rateBuckets = new Map();
+let nextRateCleanup = Date.now() + RATE_WINDOW_MS;
+
+function clientKey(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const first = typeof raw === "string" ? raw.split(",")[0].trim() : "";
+  if (first !== "" && first.length <= 64) return first;
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+/** Returns null when allowed, or the seconds to wait when limited. */
+function rateLimit(req) {
+  if (rateLimitPerMinute === 0) return null;
+  const now = Date.now();
+  if (now >= nextRateCleanup) {
+    for (const [key, bucket] of rateBuckets) {
+      if (now - bucket.start >= RATE_WINDOW_MS) rateBuckets.delete(key);
+    }
+    nextRateCleanup = now + RATE_WINDOW_MS;
+  }
+  const key = clientKey(req);
+  let bucket = rateBuckets.get(key);
+  if (bucket === undefined || now - bucket.start >= RATE_WINDOW_MS) {
+    bucket = { start: now, count: 0 };
+    rateBuckets.set(key, bucket);
+    while (rateBuckets.size > MAX_RATE_KEYS) {
+      const oldest = rateBuckets.keys().next();
+      if (oldest.done) break;
+      rateBuckets.delete(oldest.value);
+    }
+  }
+  bucket.count += 1;
+  if (bucket.count <= rateLimitPerMinute) return null;
+  return Math.max(1, Math.ceil((bucket.start + RATE_WINDOW_MS - now) / 1000));
+}
+
 /** Decode the proxied path, or return null for anything with dot or empty segments. */
 function proxyPath(url) {
   let rest;
@@ -83,6 +139,16 @@ function proxyPath(url) {
 }
 
 async function proxy(req, res, url) {
+  const retryAfter = rateLimit(req);
+  if (retryAfter !== null) {
+    sendJson(
+      res,
+      429,
+      { error: "Too many requests. Wait a moment and try again." },
+      { "retry-after": String(retryAfter) },
+    );
+    return;
+  }
   if (projectId === "") {
     sendJson(res, 503, { error: "BLOCKFROST_PROJECT_ID is not set on the demo server." });
     return;
@@ -217,5 +283,10 @@ server.listen(port, "0.0.0.0", () => {
     projectId === ""
       ? "BLOCKFROST_PROJECT_ID is not set: /api/blockfrost/* returns 503."
       : `Blockfrost proxy: /api/blockfrost/* -> ${upstream} (key held on the server)`,
+  );
+  console.log(
+    rateLimitPerMinute === 0
+      ? "Proxy rate limit: disabled (RATE_LIMIT_PER_MINUTE=0)."
+      : `Proxy rate limit: ${rateLimitPerMinute} requests per minute per client.`,
   );
 });

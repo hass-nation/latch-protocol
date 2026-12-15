@@ -1,4 +1,4 @@
-import { BrowserWallet, deserializeAddress } from "@meshsdk/core";
+import type { BrowserWallet } from "@meshsdk/core";
 
 /** A connected CIP-30 wallet: the payer every Latch builder signs with. */
 export type Session = {
@@ -13,25 +13,47 @@ export type Session = {
   networkId: number;
 };
 
-export type InstalledWallet = { name: string; icon: string; version: string };
+export type InstalledWallet = { id: string; name: string; icon: string; version: string };
 
 const HEX_56 = /^[0-9a-f]{56}$/i;
 
-/** Wallets the browser exposes through CIP-30 (window.cardano). */
+/**
+ * Wallets the browser exposes through CIP-30 (window.cardano). Discovered
+ * directly so rendering the header does not load the Mesh wallet bundle; Mesh
+ * is imported only when the user connects.
+ */
 export async function installedWallets(): Promise<InstalledWallet[]> {
-  const wallets = await BrowserWallet.getInstalledWallets();
-  return wallets.map((wallet) => {
-    const read = wallet as { name?: string; icon?: string; version?: string };
-    return {
-      name: read.name ?? "wallet",
-      icon: read.icon ?? "",
-      version: read.version ?? "",
-    };
-  });
+  const cardano = (globalThis as { cardano?: Record<string, unknown> }).cardano;
+  if (cardano === undefined || cardano === null) return [];
+  const wallets: InstalledWallet[] = [];
+  for (const key of Object.keys(cardano)) {
+    try {
+      const wallet = cardano[key] as
+        | { name?: unknown; icon?: unknown; apiVersion?: unknown }
+        | undefined;
+      if (wallet === undefined) continue;
+      if (wallet.name === undefined) continue;
+      if (wallet.icon === undefined) continue;
+      if (wallet.apiVersion === undefined) continue;
+      // BrowserWallet.enable() resolves window.cardano[id], not the display name.
+      // Mesh labels the nufiSnap key "MetaMask"; keep that display convention.
+      const name = key === "nufiSnap" ? "MetaMask" : wallet.name;
+      wallets.push({
+        id: key,
+        name: typeof name === "string" && name !== "" ? name : key,
+        icon: typeof wallet.icon === "string" ? wallet.icon : "",
+        version: typeof wallet.apiVersion === "string" ? wallet.apiVersion : "",
+      });
+    } catch {
+      // A broken wallet extension object must not hide the others.
+    }
+  }
+  return wallets;
 }
 
-export async function connectWallet(name: string): Promise<Session> {
-  const wallet = await BrowserWallet.enable(name);
+export async function connectWallet(walletId: string, displayName = walletId): Promise<Session> {
+  const { BrowserWallet, deserializeAddress } = await import("@meshsdk/core");
+  const wallet = await BrowserWallet.enable(walletId);
   const address = await wallet.getChangeAddress();
   const { pubKeyHash, stakeCredentialHash } = deserializeAddress(address);
   if (!pubKeyHash) {
@@ -42,7 +64,7 @@ export async function connectWallet(name: string): Promise<Session> {
       ? stakeCredentialHash
       : null;
   return {
-    name,
+    name: displayName,
     wallet,
     address,
     keyHash: pubKeyHash,

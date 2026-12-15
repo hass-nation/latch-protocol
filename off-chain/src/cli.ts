@@ -1,8 +1,11 @@
+import { deserializeAddress, type BuiltTx, type MeshWallet } from "@meshsdk/core";
+
 import { getBundledValidators, hasBundledBlueprint } from "./contract.js";
 import {
   createGiftCardContractFromEnv,
   createLatchContractFromEnv,
   createWalletFromEnv,
+  createWalletFromMnemonic,
   DEPLOYMENT_FILE,
   type GiftCardEnv,
   loadDeployment,
@@ -14,7 +17,14 @@ import {
   waitUntil,
 } from "./node.js";
 import { mintDemoToken } from "./demoToken.js";
-import { launchSettings } from "./settings.js";
+import {
+  assertGovernanceDelay,
+  DEFAULT_GOVERNANCE_DELAY_MS,
+  launchSettings,
+  normalizeGovernanceKeys,
+  settingsAuthKind,
+  type GovernanceKeys,
+} from "./settings.js";
 import { impliedApr, type LoanUtxo } from "./latch.js";
 
 // Runnable entry point for `just dev` / `npm start` and the Settings and gift
@@ -24,7 +34,7 @@ import { impliedApr, type LoanUtxo } from "./latch.js";
 // runs (the npm "pre" hooks call scripts/bundle-blueprint.mjs).
 //
 //   npm start                                 # status: blueprint + env + settings
-//   npx tsx src/cli.ts settings-init [delayMs] # launch the Settings instance
+//   npx tsx src/cli.ts settings-init [delayMs] [--multisig key1,key2,key3]
 //   npx tsx src/cli.ts pause | unpause         # propose + apply the pause flag
 //   npx tsx src/cli.ts create <name> <lovelace>
 //   npx tsx src/cli.ts redeem <createTxHash>
@@ -103,10 +113,111 @@ async function connect() {
         "npx tsx src/cli.ts settings-init",
     );
   }
-  return createGiftCardContractFromEnv({ env, deployment });
+  return {
+    ...(await createGiftCardContractFromEnv({ env, deployment })),
+    env,
+    deployment,
+  };
 }
 
-async function settingsInit(applyDelay: number): Promise<void> {
+async function paymentKeyHash(wallet: MeshWallet): Promise<string> {
+  const address = await wallet.getChangeAddress();
+  const { pubKeyHash } = deserializeAddress(address);
+  if (!pubKeyHash) {
+    throw new Error(
+      "The wallet's change address has no payment key; a multisig Settings change needs key-based wallets.",
+    );
+  }
+  return pubKeyHash;
+}
+
+function parseGovernanceKeys(text: string): GovernanceKeys {
+  const keys = text
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+  return normalizeGovernanceKeys(keys);
+}
+
+/**
+ * Load the second signer wallet for a 2-of-3 Settings change from
+ * GOVERNANCE_MNEMONIC_2 and check that the two wallets are distinct keys in
+ * the deployment's governance set.
+ */
+async function governanceWallets(
+  env: GiftCardEnv,
+  provider: Awaited<ReturnType<typeof createWalletFromEnv>>["provider"],
+  wallet: MeshWallet,
+  governanceKeys: readonly string[],
+): Promise<{ signers: string[]; wallets: MeshWallet[] }> {
+  const raw = (process.env.GOVERNANCE_MNEMONIC_2 ?? "").trim();
+  if (raw === "") {
+    throw new Error(
+      "This Settings instance uses 2-of-3 multisig. Set GOVERNANCE_MNEMONIC_2 in .env.local " +
+        "to the second signer's throwaway mnemonic (see .env.example).",
+    );
+  }
+  const second = await createWalletFromMnemonic(env, raw.split(/\s+/), provider);
+  const firstKey = (await paymentKeyHash(wallet)).toLowerCase();
+  const secondKey = (await paymentKeyHash(second)).toLowerCase();
+  if (firstKey === secondKey) {
+    throw new Error("GOVERNANCE_MNEMONIC_2 must be a different wallet from MNEMONIC.");
+  }
+  const keys = normalizeGovernanceKeys(governanceKeys).map((key) => key.toLowerCase());
+  for (const key of [firstKey, secondKey]) {
+    if (!keys.includes(key)) {
+      throw new Error(
+        `Wallet key ${key} is not one of this Settings instance's governance keys (${keys.join(", ")}).`,
+      );
+    }
+  }
+  return { signers: [firstKey, secondKey], wallets: [wallet, second] };
+}
+
+/**
+ * Sign with one wallet (default: the builder's payer) or with both wallets of
+ * a 2-of-3 governance transaction. `partial: false` fails if a named signer is
+ * still missing after both wallets are asked.
+ */
+async function signBuilt(built: BuiltTx, governanceSignerWallets?: MeshWallet[]): Promise<void> {
+  if (governanceSignerWallets === undefined) {
+    await built.sign();
+  } else {
+    await built.sign({ signers: governanceSignerWallets, partial: false });
+  }
+}
+
+type SettingsInitArgs = { applyDelay: number; governanceKeys?: GovernanceKeys };
+
+function parseSettingsInitArgs(args: string[]): SettingsInitArgs {
+  const usage = "usage: settings-init [applyDelayMs] [--multisig key1,key2,key3]";
+  let delayText: string | undefined;
+  let governanceKeys: GovernanceKeys | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--multisig") {
+      const value = args[index + 1];
+      if (value === undefined) throw new Error(usage);
+      governanceKeys = parseGovernanceKeys(value);
+      index += 1;
+    } else if (arg.startsWith("--multisig=")) {
+      governanceKeys = parseGovernanceKeys(arg.slice("--multisig=".length));
+    } else if (delayText === undefined) {
+      delayText = arg;
+    } else {
+      throw new Error(usage);
+    }
+  }
+  const fallback = governanceKeys === undefined ? 0 : DEFAULT_GOVERNANCE_DELAY_MS;
+  const applyDelay = delayText === undefined ? fallback : Number(delayText);
+  if (!Number.isSafeInteger(applyDelay) || applyDelay < 0) throw new Error(usage);
+  if (governanceKeys !== undefined) assertGovernanceDelay(applyDelay);
+  return governanceKeys === undefined
+    ? { applyDelay }
+    : { applyDelay, governanceKeys };
+}
+
+async function settingsInit(args: SettingsInitArgs): Promise<void> {
   const env = requireEnv();
   const { wallet, provider } = await createWalletFromEnv(env);
 
@@ -117,25 +228,45 @@ async function settingsInit(applyDelay: number): Promise<void> {
     console.log(`Funded ${address.slice(0, 20)}. from the devnet faucet.`);
   }
 
+  const multisig =
+    args.governanceKeys === undefined
+      ? undefined
+      : await governanceWallets(env, provider, wallet, args.governanceKeys);
+
   const { built, deployment } = await launchSettings({
     provider,
     wallet,
     network: await resolveNetwork(env, provider),
-    applyDelay,
+    applyDelay: args.applyDelay,
+    ...(args.governanceKeys === undefined
+      ? {}
+      : {
+          governanceKeys: args.governanceKeys,
+          governanceSigners: multisig!.signers,
+        }),
   });
-  await built.sign();
+  if (multisig === undefined) {
+    await signBuilt(built);
+  } else {
+    await signBuilt(built, multisig.wallets);
+  }
   await built.submit();
   const { txHash } = built;
   await waitForTx(provider, txHash, address);
   saveDeployment(deployment);
 
   console.log("Settings launched with pause_protocol = false.");
+  if (settingsAuthKind(deployment) === "script") {
+    console.log("  governance: 2-of-3 multisig");
+    console.log(`  governance keys: ${deployment.governanceKeys?.join(", ")}`);
+    console.log(`  apply delay: ${deployment.applyDelay} ms`);
+  }
   console.log(`  tx: ${txHash}`);
   console.log(`  saved to ${DEPLOYMENT_FILE}; gift cards are bound to it.`);
 }
 
 async function setPaused(paused: boolean): Promise<void> {
-  const { settings, provider, wallet } = await connect();
+  const { settings, provider, wallet, env, deployment } = await connect();
   const address = await wallet.getChangeAddress();
 
   // The settings validator rejects a proposal that doesn't change the value.
@@ -145,13 +276,19 @@ async function setPaused(paused: boolean): Promise<void> {
     return;
   }
 
+  const multisig =
+    settingsAuthKind(deployment) === "script"
+      ? await governanceWallets(env, provider, wallet, deployment.governanceKeys ?? [])
+      : undefined;
+  const signerOptions = multisig === undefined ? {} : { governanceSigners: multisig.signers };
+
   let applyAfter: number;
   if (state.pending?.paused === paused) {
     applyAfter = state.pending.applyAfter;
     console.log(`pause_protocol = ${paused} is already proposed; applying it.`);
   } else {
-    const proposal = await settings.proposePaused(paused);
-    await proposal.built.sign();
+    const proposal = await settings.proposePaused(paused, undefined, signerOptions);
+    await signBuilt(proposal.built, multisig?.wallets);
     await proposal.built.submit();
     const proposeTx = proposal.built.txHash;
     console.log(`Proposed pause_protocol = ${paused}.`);
@@ -163,8 +300,8 @@ async function setPaused(paused: boolean): Promise<void> {
   console.log(`Waiting until ${new Date(applyAfter).toISOString()} to apply it.`);
   await waitUntil(provider, applyAfter);
 
-  const apply = await settings.apply();
-  await apply.sign();
+  const apply = await settings.apply(undefined, signerOptions);
+  await signBuilt(apply, multisig?.wallets);
   await apply.submit();
   const applyTx = apply.txHash;
   await waitForTx(provider, applyTx, address);
@@ -371,14 +508,9 @@ async function main(): Promise<void> {
     case "status":
       await printStatus();
       break;
-    case "settings-init": {
-      const delay = Number(args[0] ?? "0");
-      if (!Number.isSafeInteger(delay) || delay < 0) {
-        throw new Error("usage: settings-init [applyDelayMs]");
-      }
-      await settingsInit(delay);
+    case "settings-init":
+      await settingsInit(parseSettingsInitArgs(args));
       break;
-    }
     case "pause":
       await setPaused(true);
       break;

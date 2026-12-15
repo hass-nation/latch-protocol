@@ -5,8 +5,8 @@ import {
   protocolFee,
   totalRepayment,
   validateTerms,
-  type CreateOfferInput,
-} from "latch-protocol-off-chain";
+} from "latch-protocol-off-chain/math";
+import type { CreateOfferInput } from "latch-protocol-off-chain";
 
 import { lookupAssetMeta, type AssetMeta } from "../assetMeta";
 import { FEE_BPS, SAMPLE_MODE } from "../config";

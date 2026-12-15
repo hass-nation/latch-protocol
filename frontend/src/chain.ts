@@ -9,7 +9,9 @@ import {
   decodeSettings,
   findSettingsUtxo,
   LatchContract,
+  settingsRefFor,
 } from "latch-protocol-off-chain";
+import type { SettingsRef } from "latch-protocol-off-chain";
 
 import {
   BLOCKFROST_BASE_URL,
@@ -18,7 +20,7 @@ import {
   NETWORK,
   NETWORK_ID,
   PROTOCOL_FEES,
-  SETTINGS_REF,
+  SETTINGS_DEPLOYMENT,
 } from "./config";
 
 // Chain wiring for the browser. Same builders, provider and Settings contract
@@ -26,6 +28,27 @@ import {
 // CIP-30 BrowserWallet instead of a mnemonic wallet.
 
 let provider: BlockfrostProvider | null = null;
+let cachedSettingsRef: SettingsRef | null | undefined;
+
+/**
+ * Derive the Settings reference lazily: settingsRefFor depends on the
+ * contracts library and blueprint, which this lazy-loaded module owns so the
+ * initial page bundle stays small.
+ */
+export function settingsRef(): SettingsRef | null {
+  if (cachedSettingsRef === undefined) {
+    cachedSettingsRef =
+      SETTINGS_DEPLOYMENT === null
+        ? null
+        : settingsRefFor(SETTINGS_DEPLOYMENT, NETWORK_ID);
+  }
+  return cachedSettingsRef;
+}
+
+/** The Settings NFT policy id, or null when no Settings instance is configured. */
+export function settingsPolicyId(): string | null {
+  return settingsRef()?.policyId ?? null;
+}
 
 export function chainProvider(): BlockfrostProvider {
   if (provider === null) {
@@ -53,14 +76,15 @@ export const READ_ONLY_PAYER: Payer = {
 };
 
 export function latchFor(wallet: Payer): LatchContract {
-  if (SETTINGS_REF === null) {
+  const settings = settingsRef();
+  if (settings === null) {
     throw new Error("No Settings instance configured. See frontend/.env.example.");
   }
   return new LatchContract({
     provider: chainProvider(),
     network: NETWORK,
     wallet,
-    settings: SETTINGS_REF,
+    settings,
     protocolFees: PROTOCOL_FEES,
     gracePeriodMs: GRACE_MS,
   });
@@ -71,13 +95,14 @@ export function latchFor(wallet: Payer): LatchContract {
  * avoids giving ProtocolSettings a signing wallet just to display a status.
  */
 export async function readPaused(): Promise<boolean> {
-  if (SETTINGS_REF === null) {
+  const settings = settingsRef();
+  if (settings === null) {
     throw new Error("No Settings instance configured. See frontend/.env.example.");
   }
-  const utxo = await findSettingsUtxo(chainProvider(), SETTINGS_REF);
+  const utxo = await findSettingsUtxo(chainProvider(), settings);
   if (utxo?.output.plutusData === undefined) {
     throw new Error(
-      `Settings UTxO not found at ${SETTINGS_REF.address}. ` +
+      `Settings UTxO not found at ${settings.address}. ` +
         "Launch it first: just -f off-chain/Justfile settings-init",
     );
   }

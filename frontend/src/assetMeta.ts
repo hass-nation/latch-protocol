@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 
-import { chainProvider } from "./chain";
 import { SAMPLE_MODE } from "./config";
 
 // Optional display metadata for a collateral asset (ticker, name, decimals),
@@ -68,6 +67,7 @@ export async function lookupAssetMeta(unit: string): Promise<AssetMeta | null> {
 
   const request = (async () => {
     try {
+      const { chainProvider } = await import("./chain");
       const raw = await chainProvider().get(`assets/${unit}`);
       const meta = parseAssetMeta(raw);
       cache.set(unit, meta);

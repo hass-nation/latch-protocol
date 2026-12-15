@@ -1,6 +1,6 @@
 import type { UTxO } from "@meshsdk/core";
-import { impliedApr } from "latch-protocol-off-chain";
-import type { LoanTerms } from "latch-protocol-off-chain";
+import { impliedApr } from "latch-protocol-off-chain/math";
+import type { LoanTerms } from "latch-protocol-off-chain/math";
 
 import type { AssetMeta } from "./assetMeta";
 

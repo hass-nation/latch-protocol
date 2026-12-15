@@ -1,0 +1,25 @@
+{
+  "note": "EXAMPLE ONLY - not a live deployment. Replace every value and the expected identifiers with those of the real deployment before publishing; verify with npx tsx src/deploymentCli.ts ../deployments/<name>.json.",
+  "network": "preprod",
+  "settings": {
+    "seedUtxo": {
+      "txHash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "outputIndex": 0
+    },
+    "authKeyHash": "22222222222222222222222222222222222222222222222222222222",
+    "applyDelay": 3600000
+  },
+  "protocolFees": {
+    "treasuryKeyHash": "33333333333333333333333333333333333333333333333333333333",
+    "feeBps": 100
+  },
+  "gracePeriodMs": 3600000,
+  "expected": {
+    "scriptHash": "5e1cefb4fdd7cd45dcb333ba7039355048df476f65601a1b0494b2e4",
+    "scriptAddress": "addr_test1wp0pema5lhtu63wukvem5upex4gy3h68dajkqxsmqj2t9eqkmdw3k",
+    "settingsPolicyId": "c0b50e0bf0c977beb3dd080111f50135eda6a4c995a0d32f9440dda9",
+    "settingsTokenName": "73657474696e6773",
+    "settingsAddress": "addr_test1wrqt2rst7ryh004nm5yqzy04qy67mf4yex26p5e0j3qdm2gxmq9hf",
+    "offerPolicyId": "9c10b5ca5c412a71eabb1febccbe91ee851aa98c3a57eb98b4025ac9"
+  }
+}

@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { BuiltTx, Payer } from "@meshsdk/core";
 import {
   LatchError,
+  totalRepayment,
   validateTerms,
-  type CreateOfferInput,
-  type LatchContract,
-} from "latch-protocol-off-chain";
+} from "latch-protocol-off-chain/math";
+import type { CreateOfferInput, LatchContract } from "latch-protocol-off-chain";
 
 import { useAssetMetadata } from "./assetMeta";
+import { ActivityPanel } from "./components/ActivityPanel";
 import { ChainDetails } from "./components/ChainDetails";
 import { CreateOffer } from "./components/CreateOffer";
 import { Header } from "./components/Header";
@@ -16,13 +17,6 @@ import { LoansPanel } from "./components/LoansPanel";
 import { Notice } from "./components/Notice";
 import { OfferList } from "./components/OfferList";
 import {
-  chainProvider,
-  latchFor,
-  readPaused,
-  READ_ONLY_PAYER,
-  signAndSubmit,
-} from "./chain";
-import {
   CONFIG_PROBLEM,
   explorerTx,
   GRACE_MS,
@@ -30,10 +24,23 @@ import {
   NETWORK_ID,
   PROTOCOL_FEES,
   SAMPLE_MODE,
-  SETTINGS_REF,
 } from "./config";
 import { sampleRows } from "./demo";
-import { lovelaceOf, shortHash } from "./format";
+import {
+  assetAmountLabel,
+  collateralLabel,
+  formatAda,
+  lovelaceOf,
+  shortHash,
+} from "./format";
+import {
+  appendActivity,
+  clearActivity,
+  loadActivity,
+  makeActivityEntry,
+  type ActivityEntry,
+} from "./history";
+import { readSharedRef, rowElementId } from "./share";
 import { rowRef, type LoanRow } from "./types";
 import type { Session } from "./wallet";
 
@@ -65,6 +72,7 @@ export default function App() {
   const [listingNotes, setListingNotes] = useState<ListingNotes>({ offers: null, loans: null });
   const [script, setScript] = useState<{ hash: string; address: string } | null>(null);
   const [paused, setPaused] = useState<boolean | null>(null);
+  const [settingsPolicy, setSettingsPolicy] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [chainProblem, setChainProblem] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -72,6 +80,12 @@ export default function App() {
   const [txHash, setTxHash] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [sharedRef] = useState(() => readSharedRef());
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const [linkedMissing, setLinkedMissing] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(SAMPLE_MODE);
+  const [activity, setActivity] = useState<ActivityEntry[]>(() => loadActivity());
+  const scrolledTarget = useRef<string | null>(null);
 
   // Display metadata (ticker, decimals) for the collateral units on screen.
   // In sample mode the hook does nothing; live misses fall back to raw names.
@@ -84,15 +98,22 @@ export default function App() {
       setRows(sampleRows());
       setScript(null);
       setPaused(null);
+      setSettingsPolicy(null);
       setListingNotes({ offers: null, loans: null });
+      setHasLoaded(true);
       return;
     }
     if (CONFIG_PROBLEM !== null) return;
 
-    const payer: Payer = session?.wallet ?? READ_ONLY_PAYER;
     setLoading(true);
     setChainProblem(null);
     try {
+      // Mesh, the blueprint and the settings derivation live in this lazy
+      // chunk, so sample mode and the first paint do not download them.
+      const { chainProvider, latchFor, readPaused, READ_ONLY_PAYER, settingsPolicyId } =
+        await import("./chain");
+      setSettingsPolicy(settingsPolicyId());
+      const payer: Payer = session?.wallet ?? READ_ONLY_PAYER;
       // A dead indexer can answer with an empty list, which would look like an
       // empty market. Probe the chain first; only a live chain may clear rows.
       await chainProvider().get("blocks/latest");
@@ -123,6 +144,7 @@ export default function App() {
       const shownOffers = validOffers.slice(0, OFFER_CAP);
       const shownLoans = activeLoans.slice(0, LOAN_CAP);
       setRows([...shownOffers, ...shownLoans]);
+      setHasLoaded(true);
 
       const offerNotes: string[] = [];
       if (validOffers.length > OFFER_CAP) {
@@ -157,20 +179,73 @@ export default function App() {
     void refresh();
   }, [refresh, refreshKey]);
 
+  // A ?offer= or ?loan= link highlights and scrolls to that row once it loads.
+  useEffect(() => {
+    if (sharedRef === null || !hasLoaded) return;
+    const match = rows.find(
+      (row) =>
+        row.id === sharedRef.id &&
+        (sharedRef.kind === "offer"
+          ? row.datum.state === "offer"
+          : row.datum.state === "active"),
+    );
+    if (match === undefined) {
+      setHighlightId(null);
+      setLinkedMissing(true);
+      return;
+    }
+    setHighlightId(match.id);
+    setLinkedMissing(false);
+    if (scrolledTarget.current === match.id) return;
+    scrolledTarget.current = match.id;
+    const timer = window.setTimeout(() => {
+      document.getElementById(rowElementId(match.id))?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [sharedRef, rows, hasLoaded]);
+
+  const termsDetail = useCallback(
+    (row: LoanRow): string => {
+      const terms = row.datum.terms;
+      const meta = assetMeta[terms.collateralPolicy + terms.collateralName] ?? null;
+      const total = totalRepayment(terms.repayment, PROTOCOL_FEES.feeBps);
+      return `${formatAda(terms.principal)} ADA principal · ${formatAda(total)} ADA total repayment · collateral ${collateralLabel(terms, meta)}`;
+    },
+    [assetMeta],
+  );
+
   const run = useCallback(
-    async (label: string, build: (latch: LatchContract) => Promise<BuiltTx>) => {
+    async (
+      label: string,
+      build: (latch: LatchContract) => Promise<BuiltTx>,
+      receipt?: { action: ActivityEntry["action"]; summary: string; detail: string },
+    ) => {
       if (session === null) return;
       setBusy(label);
       setProblem(null);
       setNotice(null);
       setTxHash(null);
       try {
+        const { latchFor, signAndSubmit } = await import("./chain");
         const built = await build(latchFor(session.wallet));
         setBusy("Confirm in your wallet…");
-        const { confirmed } = await signAndSubmit(built, (hash) => {
+        const { txHash: submittedHash, confirmed } = await signAndSubmit(built, (hash) => {
           setTxHash(hash);
           setBusy("Submitted. Waiting for the chain…");
         });
+        if (receipt !== undefined && !SAMPLE_MODE) {
+          const entry = makeActivityEntry({
+            action: receipt.action,
+            summary: receipt.summary,
+            detail: receipt.detail,
+            txHash: submittedHash,
+            network: NETWORK,
+          });
+          setActivity(appendActivity(entry));
+        }
         setNotice(
           confirmed
             ? "Confirmed on chain."
@@ -203,32 +278,55 @@ export default function App() {
   const accept = (row: LoanRow) => {
     if (row.utxo === null) return;
     const utxo = row.utxo;
-    void run("Building the acceptance…", (latch) =>
-      latch.acceptOffer(utxo).then((result) => result.built),
+    const detail = termsDetail(row);
+    void run(
+      "Building the acceptance…",
+      (latch) => latch.acceptOffer(utxo).then((result) => result.built),
+      { action: "accept", summary: "Accepted an offer", detail },
     );
   };
 
   const cancel = (row: LoanRow) => {
     if (row.utxo === null) return;
     const utxo = row.utxo;
-    void run("Building the cancellation…", (latch) => latch.cancelOffer(utxo));
+    const detail = termsDetail(row);
+    void run("Building the cancellation…", (latch) => latch.cancelOffer(utxo), {
+      action: "cancel",
+      summary: "Cancelled an offer",
+      detail,
+    });
   };
 
   const repay = (row: LoanRow) => {
     if (row.utxo === null) return;
     const utxo = row.utxo;
-    void run("Building the repayment…", (latch) => latch.repay(utxo));
+    const detail = termsDetail(row);
+    void run("Building the repayment…", (latch) => latch.repay(utxo), {
+      action: "repay",
+      summary: "Repaid a loan",
+      detail,
+    });
   };
 
   const claim = (row: LoanRow) => {
     if (row.utxo === null) return;
     const utxo = row.utxo;
-    void run("Building the default claim…", (latch) => latch.claimDefault(utxo));
+    const detail = termsDetail(row);
+    void run("Building the default claim…", (latch) => latch.claimDefault(utxo), {
+      action: "claim",
+      summary: "Claimed default collateral",
+      detail,
+    });
   };
 
   const create = (input: CreateOfferInput) => {
-    void run("Building the offer…", (latch) =>
-      latch.createOffer(input).then((result) => result.built),
+    const meta = assetMeta[input.collateralUnit] ?? null;
+    const total = totalRepayment(input.repayment, PROTOCOL_FEES.feeBps);
+    const detail = `${formatAda(input.principal)} ADA principal · ${formatAda(total)} ADA total repayment · collateral ${assetAmountLabel(input.collateralQuantity, input.collateralUnit.slice(56), meta)}`;
+    void run(
+      "Building the offer…",
+      (latch) => latch.createOffer(input).then((result) => result.built),
+      { action: "offer", summary: "Posted an offer", detail },
     );
   };
 
@@ -300,6 +398,14 @@ export default function App() {
             </Notice>
           ) : null}
 
+          {linkedMissing && sharedRef !== null ? (
+            <Notice kind="warn" title="Linked loan not found">
+              No {sharedRef.kind === "offer" ? "open offer" : "active loan"} with reference{" "}
+              <code>{sharedRef.id}</code> is shown. It may have been accepted, repaid, cancelled,
+              claimed, or hidden.
+            </Notice>
+          ) : null}
+
           {problem !== null ? (
             <Notice kind="error" title="Transaction not built">
               {problem}
@@ -348,6 +454,7 @@ export default function App() {
                   rows={rows}
                   assetMeta={assetMeta}
                   note={listingNotes.offers}
+                  highlightId={sharedRef?.kind === "offer" ? highlightId : null}
                   session={session}
                   busy={busy}
                   disabledReason={disabledReason}
@@ -358,6 +465,7 @@ export default function App() {
                   rows={rows}
                   assetMeta={assetMeta}
                   note={listingNotes.loans}
+                  highlightId={sharedRef?.kind === "loan" ? highlightId : null}
                   session={session}
                   busy={busy}
                   disabledReason={disabledReason}
@@ -366,6 +474,13 @@ export default function App() {
                 />
               </>
             )}
+            <ActivityPanel
+              entries={activity}
+              onClear={() => {
+                clearActivity();
+                setActivity([]);
+              }}
+            />
           </div>
 
           <aside className="column">
@@ -378,7 +493,7 @@ export default function App() {
             <HowItWorks />
             <ChainDetails
               script={script}
-              settingsPolicy={SETTINGS_REF?.policyId ?? null}
+              settingsPolicy={settingsPolicy}
               graceMs={GRACE_MS}
               fees={PROTOCOL_FEES}
             />

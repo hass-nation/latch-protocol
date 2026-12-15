@@ -12,10 +12,8 @@ use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, placeholder,
 }
 use helpers.{test_settings_policy, test_settings_token_name, with_settings}
+use latch_types.{Active, LoanDatum, LoanTerms, Offer, max_duration_ms}
 use protocol_settings
-
-/// Longest loan term the MVP accepts: 30 days, in milliseconds.
-pub const max_duration_ms = 2_592_000_000
 
 /// Widest validity window an Accept transaction may use: 15 minutes.
 /// The borrower controls the upper bound, which anchors `due_at`, so capping
@@ -27,27 +25,6 @@ pub const max_grace_period_ms = 604_800_000
 
 /// Highest protocol fee: 10% of the repayment, in basis points.
 pub const max_fee_bps = 1_000
-
-/// Immutable economics shared by the offer and active-loan states.
-pub type LoanTerms {
-  offer_id: ByteArray,
-  lender: VerificationKeyHash,
-  /// Optional key stake credential of the lender. When set, a repayment must
-  /// also go to an output carrying this stake credential.
-  lender_stake: Option<VerificationKeyHash>,
-  principal: Int,
-  repayment: Int,
-  duration_ms: Int,
-  collateral_policy: PolicyId,
-  collateral_name: AssetName,
-  collateral_quantity: Int,
-}
-
-/// Offer UTxOs hold the ADA principal. Active UTxOs hold borrower collateral.
-pub type LoanDatum {
-  Offer { terms: LoanTerms }
-  Active { terms: LoanTerms, borrower: VerificationKeyHash, due_at: Int }
-}
 
 pub type Action {
   Accept { borrower: VerificationKeyHash }
@@ -175,6 +152,25 @@ fn continuations_for(
   )
 }
 
+/// Whether this value carries the one offer thread token for `offer_id`.
+fn offer_token_present(
+  value: Assets,
+  offer_policy: PolicyId,
+  offer_id: ByteArray,
+) -> Bool {
+  quantity_of(value, offer_policy, offer_id) == 1
+}
+
+/// Whether any output still carries the offer thread token. Closing actions
+/// require this to be False, which forces the token to be burned.
+fn offer_token_in_outputs(
+  outputs: List<Output>,
+  offer_policy: PolicyId,
+  offer_id: ByteArray,
+) -> Bool {
+  list.any(outputs, fn(output) { quantity_of(output.value, offer_policy, offer_id) > 0 })
+}
+
 /// Single-validator MVP for fixed-term, collateral-backed ADA loans.
 ///
 /// An Offer is posted as an inline datum with principal escrowed in lovelace.
@@ -192,6 +188,7 @@ validator latch(
   treasury: VerificationKeyHash,
   fee_bps: Int,
   grace_period_ms: Int,
+  offer_policy: PolicyId,
 ) {
   spend(
     datum: Option<LoanDatum>,
@@ -226,6 +223,7 @@ validator latch(
           terms.duration_ms <= max_duration_ms,
           terms.collateral_quantity > 0,
           lovelace_of(own_input.output.value) >= terms.principal,
+          offer_token_present(own_input.output.value, offer_policy, terms.offer_id),
           when action is {
             Accept { borrower } -> {
               let settings = protocol_settings.read(
@@ -263,12 +261,14 @@ validator latch(
                   terms.collateral_policy,
                   terms.collateral_name,
                 ) >= terms.collateral_quantity,
+                offer_token_present(continuation.value, offer_policy, terms.offer_id),
                 lovelace_paid_to(tx.outputs, borrower) >= terms.principal,
               }
             }
             CancelOffer -> and {
                 signed(tx, terms.lender),
                 continuations_for(tx.outputs, script, terms.offer_id) == [],
+                !offer_token_in_outputs(tx.outputs, offer_policy, terms.offer_id),
                 lovelace_paid_to(tx.outputs, terms.lender) >= terms.principal,
               }
             _ -> False
@@ -286,7 +286,9 @@ validator latch(
           terms.duration_ms > 0,
           terms.duration_ms <= max_duration_ms,
           terms.collateral_quantity > 0,
+          offer_token_present(own_input.output.value, offer_policy, terms.offer_id),
           continuations_for(tx.outputs, script, terms.offer_id) == [],
+          !offer_token_in_outputs(tx.outputs, offer_policy, terms.offer_id),
           when action is {
             Repay -> and {
                 signed(tx, borrower),
@@ -348,6 +350,8 @@ const treasury = #"04040404040404040404040404040404040404040404040404040404"
 const lender_stake = #"05050505050505050505050505050505050505050505050505050505"
 
 const other_stake = #"06060606060606060606060606060606060606060606060606060606"
+
+const offer_policy = #"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 const collateral_policy =
   #"cccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -451,7 +455,8 @@ fn offer_input() -> Input {
     output_reference: ref(0),
     output: script_output(
       script_address(),
-      from_lovelace(50_000_000),
+      from_lovelace(50_000_000)
+        |> add(offer_policy, test_terms().offer_id, 1),
       offer_datum(),
     ),
   }
@@ -462,7 +467,9 @@ fn active_input() -> Input {
     output_reference: ref(0),
     output: script_output(
       script_address(),
-      from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 100),
+      from_lovelace(2_000_000)
+        |> add(collateral_policy, collateral_name, 100)
+        |> add(offer_policy, test_terms().offer_id, 1),
       active_datum(),
     ),
   }
@@ -473,7 +480,9 @@ fn staked_active_input() -> Input {
     output_reference: ref(0),
     output: script_output(
       script_address(),
-      from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 100),
+      from_lovelace(2_000_000)
+        |> add(collateral_policy, collateral_name, 100)
+        |> add(offer_policy, test_terms().offer_id, 1),
       staked_active_datum(),
     ),
   }
@@ -488,12 +497,23 @@ fn run(loan: LoanDatum, action: Action, tx: Transaction) -> Bool {
 }
 
 fn run_with_fee(loan: LoanDatum, action: Action, tx: Transaction, fee_bps: Int) -> Bool {
+  run_with_params(loan, action, tx, fee_bps, test_grace_period)
+}
+
+fn run_with_params(
+  loan: LoanDatum,
+  action: Action,
+  tx: Transaction,
+  fee_bps: Int,
+  grace_period_ms: Int,
+) -> Bool {
   latch.spend(
     test_settings_policy,
     test_settings_token_name,
     treasury,
     fee_bps,
-    test_grace_period,
+    grace_period_ms,
+    offer_policy,
     Some(loan),
     action,
     ref(0),
@@ -507,7 +527,8 @@ fn continuation(loan: LoanDatum, quantity: Int) -> Output {
   script_output(
     script_address(),
     from_lovelace(2_000_000)
-      |> add(collateral_policy, collateral_name, quantity),
+      |> add(collateral_policy, collateral_name, quantity)
+      |> add(offer_policy, test_terms().offer_id, 1),
     loan,
   )
 }
@@ -1053,5 +1074,300 @@ test repay_after_grace_fails() {
     active_datum(),
     Repay,
     repay_tx(borrower, due_grace + 1, good_repay_outputs()),
+  )
+}
+
+// ### Offer token guard
+
+fn untokened_offer_input() -> Input {
+  Input {
+    output_reference: ref(0),
+    output: script_output(script_address(), from_lovelace(50_000_000), offer_datum()),
+  }
+}
+
+fn untokened_active_input() -> Input {
+  Input {
+    output_reference: ref(0),
+    output: script_output(
+      script_address(),
+      from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 100),
+      active_datum(),
+    ),
+  }
+}
+
+test accept_fails_without_offer_token() {
+  let tx = accept_tx(good_accept_outputs())
+  let tx = Transaction { ..tx, inputs: [untokened_offer_input(), ..list.drop(tx.inputs, 1)] }
+  !run(offer_datum(), Accept { borrower }, tx)
+}
+
+test accept_fails_without_continuation_token() {
+  let outputs = [
+    script_output(
+      script_address(),
+      from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 100),
+      active_datum(),
+    ),
+    wallet_output(borrower, from_lovelace(50_000_000)),
+  ]
+  !run(offer_datum(), Accept { borrower }, accept_tx(outputs))
+}
+
+test accept_fails_with_wrong_token_name() {
+  let offer = Input {
+    output_reference: ref(0),
+    output: script_output(
+      script_address(),
+      from_lovelace(50_000_000) |> add(offer_policy, "wrong-name", 1),
+      offer_datum(),
+    ),
+  }
+  let tx = accept_tx(good_accept_outputs())
+  let tx = Transaction { ..tx, inputs: [offer, ..list.drop(tx.inputs, 1)] }
+  !run(offer_datum(), Accept { borrower }, tx)
+}
+
+test accept_fails_with_wrong_token_policy() {
+  let offer = Input {
+    output_reference: ref(0),
+    output: script_output(
+      script_address(),
+      from_lovelace(50_000_000)
+        |> add(attacker, test_terms().offer_id, 1),
+      offer_datum(),
+    ),
+  }
+  let tx = accept_tx(good_accept_outputs())
+  let tx = Transaction { ..tx, inputs: [offer, ..list.drop(tx.inputs, 1)] }
+  !run(offer_datum(), Accept { borrower }, tx)
+}
+
+test cancel_fails_with_token_left_in_outputs() {
+  let outputs = [
+    wallet_output(
+      lender,
+      from_lovelace(50_000_000)
+        |> add(offer_policy, test_terms().offer_id, 1),
+    ),
+  ]
+  !run(offer_datum(), CancelOffer, cancel_tx(lender, outputs))
+}
+
+test repay_fails_without_active_token() {
+  let tx = repay_tx(borrower, due - 1, good_repay_outputs())
+  let tx = Transaction { ..tx, inputs: [untokened_active_input(), ..list.drop(tx.inputs, 1)] }
+  !run(active_datum(), Repay, tx)
+}
+
+test repay_fails_with_token_left_in_outputs() {
+  let outputs = list.push(
+    good_repay_outputs(),
+    wallet_output(
+      borrower,
+      from_lovelace(2_000_000)
+        |> add(offer_policy, test_terms().offer_id, 1),
+    ),
+  )
+  !run(active_datum(), Repay, repay_tx(borrower, due - 1, outputs))
+}
+
+test claim_default_fails_without_active_token() {
+  let tx = default_tx(lender, due_grace + 1)
+  let tx = Transaction { ..tx, inputs: [untokened_active_input()] }
+  !run(active_datum(), ClaimDefault, tx)
+}
+
+test claim_default_fails_with_token_left_in_outputs() {
+  let output = wallet_output(
+    lender,
+    from_lovelace(2_000_000)
+      |> add(collateral_policy, collateral_name, 100)
+      |> add(offer_policy, test_terms().offer_id, 1),
+  )
+  let tx = Transaction { ..default_tx(lender, due_grace + 1), outputs: [output] }
+  !run(active_datum(), ClaimDefault, tx)
+}
+
+test claim_default_fails_when_two_loans_are_spent() {
+  let second = Input {
+    output_reference: ref(2),
+    output: script_output(
+      script_address(),
+      from_lovelace(2_000_000)
+        |> add(collateral_policy, collateral_name, 100)
+        |> add(offer_policy, "offer-2", 1),
+      Active {
+        terms: LoanTerms { ..test_terms(), offer_id: "offer-2" },
+        borrower,
+        due_at: due,
+      },
+    ),
+  }
+  let tx = default_tx(lender, due_grace + 1)
+  let tx = Transaction { ..tx, inputs: list.push(tx.inputs, second) }
+  !run(active_datum(), ClaimDefault, tx)
+}
+
+// ### Edge: empty asset name and split outputs
+
+test accept_succeeds_with_empty_collateral_name() {
+  let terms = LoanTerms { ..test_terms(), collateral_name: "" }
+  let offer = Input {
+    output_reference: ref(0),
+    output: script_output(
+      script_address(),
+      from_lovelace(50_000_000) |> add(offer_policy, terms.offer_id, 1),
+      Offer { terms },
+    ),
+  }
+  let out = script_output(
+    script_address(),
+    from_lovelace(2_000_000)
+      |> add(collateral_policy, "", 100)
+      |> add(offer_policy, terms.offer_id, 1),
+    Active { terms, borrower, due_at: due },
+  )
+  let tx = accept_tx([out, wallet_output(borrower, from_lovelace(50_000_000))])
+  let tx = Transaction { ..tx, inputs: [offer, ..list.drop(tx.inputs, 1)] }
+  run(Offer { terms }, Accept { borrower }, tx)
+}
+
+test repay_succeeds_with_split_outputs() {
+  let outputs = [
+    wallet_output(lender, from_lovelace(30_000_000)),
+    wallet_output(lender, from_lovelace(25_000_000)),
+    wallet_output(
+      borrower,
+      from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 60),
+    ),
+    wallet_output(
+      borrower,
+      from_lovelace(2_000_000) |> add(collateral_policy, collateral_name, 40),
+    ),
+  ]
+  run(active_datum(), Repay, repay_tx(borrower, due - 1, outputs))
+}
+
+test repay_succeeds_with_split_fee_outputs() {
+  let outputs = list.concat(
+    good_repay_outputs(),
+    [
+      wallet_output(treasury, from_lovelace(200_000)),
+      wallet_output(treasury, from_lovelace(75_000)),
+    ],
+  )
+  run_with_fee(active_datum(), Repay, repay_tx(borrower, due - 1, outputs), 50)
+}
+
+// ### Edge: fee rounding and bounds
+
+test repay_succeeds_with_one_bp_fee() {
+  run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, fee_repay_outputs(5_500)),
+    1,
+  )
+}
+
+test repay_fails_with_short_one_bp_fee() {
+  !run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, fee_repay_outputs(5_499)),
+    1,
+  )
+}
+
+test repay_succeeds_with_max_fee() {
+  run_with_fee(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, fee_repay_outputs(5_500_000)),
+    max_fee_bps,
+  )
+}
+
+test repay_fails_with_fee_above_max_on_claim() {
+  !run_with_params(
+    active_datum(),
+    ClaimDefault,
+    default_tx(lender, due_grace + 1),
+    max_fee_bps + 1,
+    test_grace_period,
+  )
+}
+
+test cancel_fails_with_negative_fee() {
+  !run_with_params(
+    offer_datum(),
+    CancelOffer,
+    cancel_tx(lender, [wallet_output(lender, from_lovelace(50_000_000))]),
+    -1,
+    test_grace_period,
+  )
+}
+
+// ### Edge: zero grace period and parameter bounds
+
+test repay_succeeds_before_due_with_zero_grace() {
+  run_with_params(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due - 1, good_repay_outputs()),
+    test_fee_bps,
+    0,
+  )
+}
+
+test repay_fails_at_due_with_zero_grace() {
+  !run_with_params(
+    active_datum(),
+    Repay,
+    repay_tx(borrower, due, good_repay_outputs()),
+    test_fee_bps,
+    0,
+  )
+}
+
+test claim_default_fails_at_due_with_zero_grace() {
+  !run_with_params(
+    active_datum(),
+    ClaimDefault,
+    default_tx(lender, due),
+    test_fee_bps,
+    0,
+  )
+}
+
+test claim_default_succeeds_after_due_with_zero_grace() {
+  run_with_params(
+    active_datum(),
+    ClaimDefault,
+    default_tx(lender, due + 1),
+    test_fee_bps,
+    0,
+  )
+}
+
+test claim_default_fails_with_grace_above_max() {
+  !run_with_params(
+    active_datum(),
+    ClaimDefault,
+    default_tx(lender, due_grace + 1),
+    test_fee_bps,
+    max_grace_period_ms + 1,
+  )
+}
+
+test cancel_fails_with_negative_grace() {
+  !run_with_params(
+    offer_datum(),
+    CancelOffer,
+    cancel_tx(lender, [wallet_output(lender, from_lovelace(50_000_000))]),
+    test_fee_bps,
+    -1,
   )
 }

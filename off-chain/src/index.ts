@@ -8,6 +8,8 @@
 // "latch-protocol-off-chain/node" subpath so they never reach a browser
 // bundle.
 export * from "./contract.js";
+export * from "./math.js";
 export * from "./settings.js";
 export * from "./latch.js";
+export * from "./deployment.js";
 

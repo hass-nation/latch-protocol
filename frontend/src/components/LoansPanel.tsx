@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { protocolFee, totalRepayment } from "latch-protocol-off-chain";
+import { protocolFee, totalRepayment } from "latch-protocol-off-chain/math";
 
 import type { AssetMeta } from "../assetMeta";
 import { FEE_BPS, GRACE_MS } from "../config";
@@ -15,14 +15,18 @@ import {
   shortHash,
   termLabel,
 } from "../format";
+import { downloadLoanReminder } from "../reminders";
+import { rowElementId } from "../share";
 import type { LoanRow } from "../types";
 import type { Session } from "../wallet";
 import { Figure } from "./Figure";
+import { ShareLinkButton } from "./ShareLinkButton";
 
 export function LoansPanel({
   rows,
   assetMeta,
   note = null,
+  highlightId = null,
   session,
   busy,
   disabledReason,
@@ -32,6 +36,7 @@ export function LoansPanel({
   rows: LoanRow[];
   assetMeta: Record<string, AssetMeta | null>;
   note?: string | null;
+  highlightId?: string | null;
   session: Session | null;
   busy: string | null;
   disabledReason: string | null;
@@ -114,7 +119,11 @@ export function LoansPanel({
             }
 
             return (
-              <li className={rowClass} key={row.id}>
+              <li
+                className={`${rowClass}${highlightId === row.id ? " loan-highlight" : ""}`}
+                id={rowElementId(row.id)}
+                key={row.id}
+              >
                 <div className="loan-top">
                   <span className={`tag ${tagClass}`}>{tag}</span>
                   <span className="loan-ref num" title={row.id}>
@@ -193,6 +202,28 @@ export function LoansPanel({
                   >
                     Claim collateral
                   </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    title="Download a calendar file with the due time and the end of the grace window."
+                    onClick={() =>
+                      downloadLoanReminder({
+                        id: row.id,
+                        sample: row.sample,
+                        dueAt,
+                        graceMs: GRACE_MS,
+                        principalLabel: `${formatAda(terms.principal)} ADA`,
+                        lenderRepaymentLabel: `${formatAda(terms.repayment)} ADA`,
+                        feeLabel: fee > 0n ? `${formatAda(fee)} ADA` : null,
+                        totalRepaymentLabel: `${formatAda(total)} ADA`,
+                        collateralLabel: collateralLabel(terms, meta),
+                        unitLabel: unit,
+                      })
+                    }
+                  >
+                    Add to calendar
+                  </button>
+                  <ShareLinkButton kind="loan" id={row.id} />
                 </div>
               </li>
             );

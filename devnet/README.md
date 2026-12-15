@@ -13,7 +13,7 @@ It is a development/testing tool, never deployed, which is why it fills the
 
 | Command | What it does |
 |---|---|
-| `just test` | **Self-contained.** Spins up a throwaway devnet, runs the integration tests against it (the dependency-free seam check in `integration.test.mjs`, plus the off-chain suites), then tears it down - one command, no `just dev` first. If `yaci-devkit` isn't installed, it skips and passes (so CI without it stays green). |
+| `just test` | **Self-contained.** Spins up a throwaway devnet, runs the integration tests against it (the dependency-free seam check in `integration.test.mjs`, plus the off-chain suites), then tears it down - one command, no `just dev` first. If `yaci-devkit` isn't installed, it skips and passes. Set `CARDANO_INIT_REQUIRE_DEVNET=1` to turn a missing devkit or unreachable devnet into a hard failure instead. |
 | `just dev` | Start a **persistent** devnet (for iterating on transactions with the off-chain `create`/`redeem`) and write its connection details into `../.env`. Long-running - Ctrl-C to stop. |
 | `just clean` | Stop the devnet and clear the connection details from `../.env`. |
 | `just build` | No-op (a devnet has nothing to build). |
@@ -22,6 +22,21 @@ It is a development/testing tool, never deployed, which is why it fills the
 wait until the chain is advancing and the faucet can fund an address  run
 `integration.test.mjs`  always tear down). `just dev` is only for interactive
 work where you want a devnet to stay up.
+
+## CI devnet job
+
+`.github/workflows/aiken.yml` has a `devnet` job alongside the on-chain,
+off-chain and frontend jobs. It installs Node 22, Temurin Java 21, `just`, Aiken
+1.1.24 and `@bloxbean/yaci-devkit@0.12.0`, then runs
+`CARDANO_INIT_REQUIRE_DEVNET=1 sh scripts/devnet-test.sh` from `devnet/` with a
+35-minute timeout. Setting `CARDANO_INIT_REQUIRE_DEVNET=1` turns every graceful
+skip into a failure: the script must start Yaci, run `integration.test.mjs` and
+the off-chain devnet suites, and tear the devnet down. On failure the job
+uploads `devnet/.yaci-devnet.log` as an artifact.
+
+The job was added in the current changes but has not run on GitHub Actions yet.
+It has also not run locally in this workspace because Yaci DevKit is not
+installed; a plain `just test` here skips the devnet step.
 
 ## How off-chain connects to it
 
@@ -76,17 +91,20 @@ against the live devnet instead of skipping:
 - `GiftCard + Settings` (the scaffold's example): launch Settings, lock a gift
   card, pause and unpause, redeem.
 - `Latch lifecycle`: mint a throwaway collateral token with the demo helper
-  (`mintDemoToken`), launch Settings, then run offer / accept / repay with the
-  protocol fee, a grace-period default claim (the test uses a 2-second grace
-  period), cancel, and a paused acceptance that is refused while cancel still
-  works.
+  (`mintDemoToken`), launch Settings, then create an offer (the builder spends a
+  seed UTxO and mints the offer token), run accept / repay with the protocol fee
+  (the token moves to the Active output and is burned on repayment), cancel, a
+  grace-period default claim (the test uses a 2-second grace period), and a
+  paused acceptance that is refused while cancel still works.
 
 Both suites need the on-chain blueprint (`just build` or
 `just -f on-chain/Justfile build`), because the off-chain package bundles it;
 without one they skip. They also skip when `INDEXER_URL` is not set, so a plain
-`npm test` in `off-chain/` stays offline. The Latch lifecycle test needs a
-short wait for devnet time to pass the due time plus the grace period, so it
-takes roughly half a minute once the devnet is ready.
+`npm test` in `off-chain/` stays offline. Under
+`CARDANO_INIT_REQUIRE_DEVNET=1` they fail instead of skipping if the devnet is
+not live. The Latch lifecycle test needs a short wait for devnet time to pass
+the due time plus the grace period, so it takes roughly half a minute once the
+devnet is ready.
 
 ## Extending the test
 

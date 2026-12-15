@@ -30,11 +30,13 @@ test: _install
 dev: _install
     npm run start
 
-# Launch the Settings instance (pause_protocol = false), owned by your wallet's
-# key, and save it to settings.json. Gift cards are bound to it. <delay> is the
-# minimum ms between proposing a change and applying it.
-settings-init delay="0": _install
-    npx tsx src/cli.ts settings-init {{delay}}
+# Launch the Settings instance (pause_protocol = false) and save it to
+# settings.json. Gift cards are bound to it. Without --multisig it is owned by
+# your wallet's key with an optional delay in ms (default 0). With
+# `--multisig key1,key2,key3` it uses a 2-of-3 governance script; delay default
+# 86400000, minimum 3600000.
+settings-init *args: _install
+    npx tsx src/cli.ts settings-init {{args}}
 
 # Pause the protocol: propose pause_protocol = true, then apply it.
 pause: _install
@@ -86,6 +88,12 @@ cancel ref: _install
 # Demo helper (NOT part of the Latch protocol): mint <quantity> of a throwaway native token for collateral and print its unit.
 mint-demo-token quantity="1000": _install
     npx tsx src/cli.ts mint-demo-token {{quantity}}
+
+# Verify a deployment manifest against the bundled blueprint and its parameters.
+# Example:
+#   just -f off-chain/Justfile check-deployment ../deployments/example.json
+check-deployment file="../deployments/example.json": _install
+    npx tsx src/deploymentCli.ts {{file}}
 
 clean:
     @rm -rf node_modules dist

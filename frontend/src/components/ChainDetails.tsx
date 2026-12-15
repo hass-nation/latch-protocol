@@ -1,6 +1,6 @@
-import type { ProtocolFees } from "latch-protocol-off-chain";
+import type { ProtocolFees } from "latch-protocol-off-chain/math";
 
-import { explorerAddress, NETWORK } from "../config";
+import { explorerAddress, NETWORK, SAMPLE_MODE } from "../config";
 import { shortHash, termLabel } from "../format";
 
 export function ChainDetails({
@@ -47,7 +47,9 @@ export function ChainDetails({
 
       <dl className="details">
         <dt>Settings policy</dt>
-        <dd className="num">{settingsPolicy ?? "not configured"}</dd>
+        <dd className="num">
+          {settingsPolicy ?? (SAMPLE_MODE ? "sample mode" : "not configured")}
+        </dd>
         <dt>Grace period</dt>
         <dd>{termLabel(BigInt(graceMs))} after the due time</dd>
         <dt>Protocol fee</dt>
@@ -60,9 +62,9 @@ export function ChainDetails({
 
       <p className="fine">
         The validator is parameterised by the Settings policy and token name, the treasury key
-        hash, the fee in basis points and the grace period. Changing any of them gives a different
-        script address. When the fee is on, the borrower pays at least 1 ADA as a separate treasury
-        output.
+        hash, the fee in basis points, the grace period and the offer-token policy ID (derived from
+        the bundled blueprint). Changing any of them gives a different script address. When the fee
+        is on, the borrower pays at least 1 ADA as a separate treasury output.
       </p>
     </section>
   );

@@ -1,4 +1,4 @@
-import type { LoanTerms } from "latch-protocol-off-chain";
+import type { LoanTerms } from "latch-protocol-off-chain/math";
 
 import type { LoanRow } from "./types";
 

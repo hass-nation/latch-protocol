@@ -173,7 +173,7 @@ const feeBorrower = () =>
 
 function terms(overrides: Partial<LoanTerms> = {}): LoanTerms {
   return {
-    offerId: "0123456789abcdef0123456789abcdef",
+    offerId: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     lender: LENDER,
     lenderStake: null,
     principal: 50_000_000n,
@@ -192,7 +192,15 @@ function scriptUtxo(
   amount: Record<string, bigint>,
   datum: Parameters<typeof loanDatumToData>[0],
 ): UTxO {
-  return utxo(n, contract.scriptAddress, amount, serializeData(loanDatumToData(datum)));
+  // Every live Latch UTxO carries its one offer thread token. The helpers add
+  // it automatically; a test can build a bare UTxO with utxo() to exercise the
+  // missing-token failure.
+  return utxo(
+    n,
+    contract.scriptAddress,
+    { ...amount, [contract.offerPolicyId + datum.terms.offerId]: 1n },
+    serializeData(loanDatumToData(datum)),
+  );
 }
 
 const offerUtxo = (c: LatchContract) =>
@@ -346,10 +354,40 @@ describe.runIf(bundled)("Latch transaction builders", () => {
       });
       expect(t.lender).toBe(LENDER);
       expect(t.lenderStake).toBeNull();
-      expect(t.offerId).toMatch(/^[0-9a-f]{32}$/);
+      expect(t.offerId).toMatch(/^[0-9a-f]{64}$/);
       const out = built.outputs.find((o) => o.address === c.scriptAddress);
       expect(out).toBeDefined();
       expect(lovelace(out)).toBe(50_000_000n);
+      expect(quantity(out, c.offerPolicyId + t.offerId)).toBe(1n);
+      expect(c.scriptAddress).not.toBe("");
+    });
+
+    it("rejects a caller-supplied offerId that differs from the seed name", async () => {
+      await rejects(
+        lender().createOffer({
+          principal: 50_000_000n,
+          repayment: 55_000_000n,
+          durationMs: ONE_DAY,
+          collateralUnit: UNIT,
+          collateralQuantity: 100n,
+          offerId: "00".repeat(32),
+        }),
+        "INVALID_PARAMS",
+      );
+    });
+
+    it("refuses the offer-token policy as collateral", async () => {
+      const c = lender();
+      await rejects(
+        c.createOffer({
+          principal: 50_000_000n,
+          repayment: 55_000_000n,
+          durationMs: ONE_DAY,
+          collateralUnit: c.offerPolicyId + COLLATERAL_NAME,
+          collateralQuantity: 100n,
+        }),
+        "INVALID_TERMS",
+      );
     });
 
     it("records the lender's key stake credential from a base-address wallet", async () => {
@@ -546,6 +584,17 @@ describe.runIf(bundled)("Latch transaction builders", () => {
       const thin = scriptUtxo(c, 12, { lovelace: 10_000_000n }, { state: "offer", terms: terms() });
       await rejects(c.acceptOffer(thin), "UNDERFUNDED");
     });
+
+    it("refuses an offer without its offer thread token", async () => {
+      const c = borrower();
+      const bare = utxo(
+        15,
+        c.scriptAddress,
+        { lovelace: 50_000_000n },
+        serializeData(loanDatumToData({ state: "offer", terms: terms() })),
+      );
+      await rejects(c.acceptOffer(bare), "MISSING_OFFER_TOKEN");
+    });
   });
 
   describe("repay", () => {
@@ -664,7 +713,8 @@ describe.runIf(bundled)("Latch transaction builders", () => {
     it("builds a transaction the validator accepts", async () => {
       const c = lender();
       const built = await c.cancelOffer(offerUtxo(c));
-      expect(built.redeemers.length).toBe(1);
+      // One spend redeemer for the Offer and one mint redeemer to burn its token.
+      expect(built.redeemers.length).toBe(2);
     });
 
     it("works while the protocol is paused", async () => {
@@ -692,6 +742,12 @@ describe.runIf(bundled)("Latch transaction builders", () => {
         activeUtxo(c),
         utxo(13, c.scriptAddress, { lovelace: 5_000_000n }, serializeData(mConStr0([]))),
         scriptUtxo(c, 14, { lovelace: 1_000_000n }, { state: "offer", terms: terms() }),
+        utxo(
+          15,
+          c.scriptAddress,
+          { lovelace: 50_000_000n },
+          serializeData(loanDatumToData({ state: "offer", terms: terms() })),
+        ),
       ]);
       expect((await c.listLoans()).length).toBe(3);
       const offers = await c.listOffers();

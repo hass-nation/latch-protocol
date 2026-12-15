@@ -1,5 +1,5 @@
 import type { UTxO } from "@meshsdk/core";
-import type { LoanDatum } from "latch-protocol-off-chain";
+import type { LoanDatum } from "latch-protocol-off-chain/math";
 
 /** One row in the market or the loans list. `utxo` is null for sample data. */
 export type LoanRow = {

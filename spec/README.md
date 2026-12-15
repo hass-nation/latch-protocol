@@ -4,8 +4,8 @@ The human-readable design source for Latch. Keep this document aligned with the 
 
 ## Protocol
 
-- [Latch fixed-term ADA loans](latch.md): offer, collateralized acceptance, repayment, default claim, cancellation, and safety invariants.
+- [Latch fixed-term ADA loans](latch.md): offer token creation, collateralized acceptance, repayment, default claim, cancellation, optional Settings governance, and safety invariants.
 
 ## Scaffold note
 
-The generated `giftcard.md` and `on-chain/validators/giftcard.ak` are still the untouched cardano-init worked example. They are scaffolding, not the Latch implementation. Replace them together before presenting the protocol as implemented.
+`on-chain/validators/giftcard.ak` is the untouched cardano-init worked example, kept as a Settings-binding test harness and demo. It is scaffolding, not part of the Latch protocol or its script address.

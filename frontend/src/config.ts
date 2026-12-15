@@ -3,9 +3,9 @@ import {
   DEFAULT_PROTOCOL_FEES,
   MAX_FEE_BPS,
   MAX_GRACE_PERIOD_MS,
-  settingsRefFor,
-} from "latch-protocol-off-chain";
-import type { ProtocolFees, SettingsDeployment, SettingsRef } from "latch-protocol-off-chain";
+} from "latch-protocol-off-chain/math";
+import type { ProtocolFees } from "latch-protocol-off-chain/math";
+import type { SettingsDeployment } from "latch-protocol-off-chain";
 
 // Everything the frontend needs from the environment. The blueprint is not
 // here: the off-chain package compiles it in at build time, which is the
@@ -39,6 +39,7 @@ const ZERO_HASH = "00".repeat(28);
 
 const seedTxHash = (env.VITE_SETTINGS_SEED_TXHASH ?? "").trim();
 const authKeyHash = (env.VITE_SETTINGS_AUTH_KEY_HASH ?? "").trim();
+const authKindRaw = (env.VITE_SETTINGS_AUTH_KIND ?? "").trim().toLowerCase();
 const seedIndex = Number(env.VITE_SETTINGS_SEED_INDEX ?? "0");
 const applyDelay = Number(env.VITE_SETTINGS_APPLY_DELAY ?? "0");
 
@@ -51,6 +52,9 @@ if (seedTxHash !== "" && !HEX_64.test(seedTxHash)) {
 }
 if (authKeyHash !== "" && !HEX_56.test(authKeyHash)) {
   settingsProblems.push("VITE_SETTINGS_AUTH_KEY_HASH must be a 56-character hex key hash");
+}
+if (authKindRaw !== "" && authKindRaw !== "key" && authKindRaw !== "script") {
+  settingsProblems.push('VITE_SETTINGS_AUTH_KIND must be "key" (default) or "script"');
 }
 if (!Number.isSafeInteger(seedIndex) || seedIndex < 0) {
   settingsProblems.push("VITE_SETTINGS_SEED_INDEX must be a non-negative whole number");
@@ -133,6 +137,14 @@ export const GRACE_MS: number = SAMPLE_MODE
     ? parsedGrace
     : DEFAULT_GRACE_PERIOD_MS;
 
+/**
+ * "key" is the default single-key Settings deployment. "script" means the
+ * deployment's auth key hash is a 2-of-3 governance script hash (the browser
+ * only reads Settings, so it needs the kind and hash, not the three keys).
+ */
+export const SETTINGS_AUTH_KIND: "key" | "script" =
+  authKindRaw === "script" ? "script" : "key";
+
 export const SETTINGS_DEPLOYMENT: SettingsDeployment | null =
   !settingsPresent || settingsProblems.length > 0
     ? null
@@ -140,10 +152,8 @@ export const SETTINGS_DEPLOYMENT: SettingsDeployment | null =
         seedUtxo: { txHash: seedTxHash, outputIndex: seedIndex },
         authKeyHash,
         applyDelay,
+        authKind: SETTINGS_AUTH_KIND,
       };
-
-export const SETTINGS_REF: SettingsRef | null =
-  SETTINGS_DEPLOYMENT === null ? null : settingsRefFor(SETTINGS_DEPLOYMENT, NETWORK_ID);
 
 /** What a live run still needs. Empty in sample mode, which needs nothing. */
 export const MISSING_CONFIG: string[] = SAMPLE_MODE

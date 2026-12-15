@@ -1,10 +1,18 @@
 # Latch — DevX Hackathon execution plan
 
-**Status date:** 12 December 2026  
-**Submission deadline:** 13 December 2026, 18:00 UTC  
+**Status date:** 15 December 2026
+
+**Submission deadline:** 13 December 2026, 18:00 UTC (passed; eligibility and submission placeholders remain unresolved)
 **Project:** Latch, a testnet-first, fixed-term ADA lending protocol with native-asset collateral.
 
-This is the build order and acceptance checklist for the remaining hackathon work. Scope is deliberately limited to one lender-funded offer, one borrower, exact repayment, and a time-gated default path. The pitch must describe the prototype accurately and must not imply audited or production security.
+This is the build order and acceptance checklist for the hackathon work. Scope is deliberately limited to one lender-funded offer, one borrower, exact repayment, and a time-gated default path. The pitch must describe the prototype accurately and must not imply audited or production security.
+
+## Current status (15 December 2026)
+
+- **Implemented and passing offline:** the six-parameter `latch.spend` validator, the `latch_offer.mint` one-shot offer-token policy, shared `latch_types.ak`, and the optional 2-of-3 `governance` withdrawal validator (`aiken check`: 107 checks, 0 errors/warnings). Off-chain builders, governance-enabled Settings, deployment manifest check, CLI and frontend typecheck/build pass; off-chain tests: 94 passed, 2 devnet integration tests skipped.
+- **Added in the current working tree (not yet committed or deployed):** offer-token creation guard (offer ID derived from a spent seed UTxO; every Offer/Active UTxO must hold the token; Accept carries it; Repay/Claim/Cancel burn it; new script address required), optional 2-of-3 Settings governance with a 1-hour minimum apply delay (CLI default 24 hours; two-wallet signing via `MNEMONIC` + `GOVERNANCE_MNEMONIC_2`), deployment manifest verification (`deployments/example.json` is a non-live example), frontend safety tools (share links, collateral coverage helper, `.ics` reminders, local activity receipts), proxy rate limiting, a CI `devnet` job, and `PITCH.md`.
+- **Not run / not done:** no devnet lifecycle run here (Yaci DevKit unavailable; CI devnet job added but not run yet), no preprod or hosted deployment, no funded wallet or provider key configured, no browser/live UI exercise, no independent audit or live two-wallet multisig run. Eligibility, team names, demo video, final commit SHA and pitch PDF remain unresolved placeholders.
+- **Next:** run the devnet suite (locally with Yaci or via the CI devnet job), deploy a fresh Settings instance and six-parameter Latch script to preprod, publish a checked deployment manifest with transaction links, exercise the live frontend and (when ready) the two-wallet multisig path, then fill the pitch placeholders and resolve eligibility.
 
 ## 0. Resolve eligibility before spending the build window
 
@@ -35,19 +43,17 @@ No oracle, partial repayment, liquidation auction, governance token, or multi-co
 
 ### Gate A — Make the Aiken contract compile
 
-**Current state:** `on-chain/validators/latch.ak` exists, but the latest GitHub Actions run fails while type-checking its datum soft-cast. It has not passed `aiken check` or `aiken build`.
+**Current state (15 December 2026):** implemented and passing. `aiken check` reports 107 checks with 0 errors and 0 warnings; `aiken build` produces a blueprint with `latch.spend` (six parameters), `latch_offer.mint` and `governance.withdraw`, plus the scaffold gift-card example.
 
-- Fix the Aiken datum pattern matching for Offer and Active continuations.
-- Preserve the single-Latch-input guard against double satisfaction.
-- Verify signatures, principal funding, collateral quantity, due-time bounds, no repeated active continuation, lender cancellation, and the Contracts Library pause reference.
-- Add validator tests for successful accept/repay/default/cancel and failures for wrong signer, wrong payment, wrong collateral, early default, late repayment, pause enabled, malformed/missing continuation, and duplicate offer use.
-- Run `aiken check` and `aiken build` in GitHub Actions; only proceed when both pass.
+- Datum matching is fixed and the single-Latch-input guard is preserved.
+- Validators check signatures, principal funding, collateral quantity, due-time bounds, no repeated continuation, lender cancellation, the Contracts Library pause reference, offer-token custody and the 2-of-3 governance signer rule.
+- Tests cover the original accept/repay/default/cancel success and failure cases, the offer-token mint/custody/burn rules and governance quorum cases.
 
-**Exit:** CI is green and generated `blueprint/plutus.json` contains the Latch validator with stable datum/redeemer shapes.
+**Exit:** met offline: the CI on-chain/off-chain/frontend steps pass locally, and `blueprint/plutus.json` contains the Latch and offer-token validators with stable datum/redeemer shapes.
 
 ### Gate B — Wire real transactions
 
-Replace the generated gift-card CLI path with MeshJS Latch builders:
+**Status (15 December 2026): complete offline.** MeshJS Latch builders, CLI and deployment manifest check replace the gift-card path for Latch flows (the gift-card scaffold remains as a Settings-binding example).
 
 - Create and publish an Offer.
 - Accept an Offer with borrower signature, collateral, loan payout, validity upper bound, and Settings reference input.
@@ -58,9 +64,11 @@ Replace the generated gift-card CLI path with MeshJS Latch builders:
 
 Use `.env.example` for provider configuration; never add wallet seed phrases or API keys to Git.
 
-**Exit:** every builder constructs the intended unsigned transaction from a test fixture, and the protocol spec matches the datum/redeemer encoding.
+**Exit:** met offline: every builder constructs its unsigned transaction from fixtures, and `spec/latch.md` matches the six-parameter validator, offer-token rules and optional governance.
 
 ### Gate C — Prove the lifecycle on test network
+
+**Status (15 December 2026): blocked / not done.** Blueprint and offline suites pass, and a CI `devnet` job was added, but the devnet lifecycle test and CI devnet job have not run; there is no preprod deployment, provider key, funded wallet or published script address/Settings reference. The offer-token guard changed the validator parameters, so deployment must start from a fresh Settings instance and new script address.
 
 - Run `just build` and `just test`, including devnet integration and team-written validator tests.
 - Deploy the Latch validator and Contracts Library Settings instance to Cardano preprod.
@@ -74,6 +82,8 @@ Use `.env.example` for provider configuration; never add wallet seed phrases or 
 
 Create a small frontend that runs against preprod with one documented command (target: `just frontend`):
 
+**Status (15 December 2026): built and checked offline; live path not exercised.** Type-check and production build pass. The UI includes the listed items plus share links, collateral coverage helper, `.ics` reminders, local activity receipts, a rate-limited hosted proxy and lazy loading of chain/wallet code; no browser or live preprod run was done.
+
 - Connect an external CIP-30 wallet and display the selected network.
 - List open offers and show principal, repayment, collateral unit/quantity, term, and implied APR.
 - Let a lender create an offer and a borrower accept or repay it.
@@ -85,6 +95,8 @@ Create a small frontend that runs against preprod with one documented command (t
 
 ### Gate E — Submit a credible pitch and final commit
 
+**Status (15 December 2026): partial.** `PITCH.md` exists with explicit assumptions and a worked example, and README, PLAN and spec are updated. Team names, demo video, final SHA, pitch PDF and eligibility confirmation are still placeholders.
+
 - Add accurate team member names and a concise project overview to README.
 - Document architecture, tested actions, known limitations, and reproducible commands.
 - Prepare a short profitability pitch with explicit assumptions: lender interest comes from the repayment spread; a future protocol fee is a proposal unless fee collection is implemented and tested.
@@ -94,8 +106,20 @@ Create a small frontend that runs against preprod with one documented command (t
 
 **Exit:** public repo, exact final SHA, passing required checks, preprod identifiers, frontend instructions, `.env.example`, and pitch are all present.
 
-## 3. Triage rules
+## 3. Remaining work and blockers
 
-Prioritize in this order: eligibility confirmation → compiling validator → adversarial validator tests → offer/accept/repay preprod flow → usable frontend → default/cancel polish → pitch visuals.
+- Run `just -f devnet/Justfile test` with Yaci DevKit installed (or the GitHub Actions `devnet` job) and fix any devnet failures; `CARDANO_INIT_REQUIRE_DEVNET=1` makes skips fail.
+- Deploy a fresh Settings instance and six-parameter Latch validator to preprod with a funded throwaway wallet and provider key; record the deployment in a manifest and verify it with `just -f off-chain/Justfile check-deployment file=../deployments/<name>.json`.
+- Exercise offer → accept → repay, default and cancel on preprod with two wallets. If using `--multisig`, test launch and pause/unpause with both `MNEMONIC` and `GOVERNANCE_MNEMONIC_2`.
+- Exercise the live frontend through the hosted proxy and confirm the rate limit/429 behavior in the deployed environment.
+- Independent audit/fuzzing of `latch.ak`, `latch_offer.ak` and `governance.ak`; test a recovery drill.
+- Fill `PITCH.md` placeholders (team names, demo video, final submission SHA), generate the pitch PDF if required, and resolve eligibility (kickoff registration and first-commit rule).
+- Commit and push the current working-tree changes and any deployment manifest once verified.
+
+External blockers: Yaci DevKit/devnet runtime and Java/Docker are not available in this workspace; no Blockfrost/Demeter key or funded preprod wallet is configured; hosted deployment is not set up; eligibility/registration, team names, demo video and pitch PDF require people or external confirmations.
+
+## 4. Triage rules
+
+Prioritize in this order: eligibility confirmation → devnet and preprod lifecycle run → deployment manifest with published identifiers → live frontend exercise → independent audit/recovery drill → pitch placeholders and submission.
 
 If time compresses, remove features and polish before weakening validator checks. Do not publish a claimed deployment, passing test, or revenue feature until it exists and has been verified.

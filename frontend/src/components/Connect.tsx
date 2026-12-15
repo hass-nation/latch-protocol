@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { connectWallet, installedWallets, type InstalledWallet, type Session } from "../wallet";
+import type { InstalledWallet, Session } from "../wallet";
 
 export function Connect({ onConnect }: { onConnect: (session: Session) => void }) {
   const [wallets, setWallets] = useState<InstalledWallet[]>([]);
@@ -11,11 +11,12 @@ export function Connect({ onConnect }: { onConnect: (session: Session) => void }
 
   useEffect(() => {
     let live = true;
-    installedWallets()
+    import("../wallet")
+      .then(({ installedWallets }) => installedWallets())
       .then((list) => {
         if (!live) return;
         setWallets(list);
-        setSelected(list[0]?.name ?? "");
+        setSelected(list[0]?.id ?? "");
       })
       .catch((problem: unknown) => {
         if (live) setError(problem instanceof Error ? problem.message : String(problem));
@@ -32,7 +33,12 @@ export function Connect({ onConnect }: { onConnect: (session: Session) => void }
     setBusy(true);
     setError(null);
     try {
-      onConnect(await connectWallet(selected));
+      const wallet = wallets.find((item) => item.id === selected);
+      if (wallet === undefined) {
+        throw new Error("Choose a CIP-30 wallet first.");
+      }
+      const { connectWallet } = await import("../wallet");
+      onConnect(await connectWallet(wallet.id, wallet.name));
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : String(problem));
     } finally {
@@ -59,7 +65,7 @@ export function Connect({ onConnect }: { onConnect: (session: Session) => void }
         disabled={busy}
       >
         {wallets.map((wallet) => (
-          <option key={wallet.name} value={wallet.name}>
+          <option key={wallet.id} value={wallet.id}>
             {wallet.name}
           </option>
         ))}

@@ -676,6 +676,120 @@ select:focus {
   outline-offset: 2px;
 }
 
+/* ---------- collateral valuation check ---------- */
+
+.loan {
+  scroll-margin-top: 90px;
+}
+
+.loan-highlight {
+  border-color: rgba(240, 180, 41, 0.75);
+  box-shadow: 0 0 0 2px rgba(240, 180, 41, 0.18);
+}
+
+.risk-check {
+  margin: 0 0 10px;
+  border-top: 1px dashed var(--line);
+  padding-top: 10px;
+}
+
+.risk-label {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.risk-input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.risk-input-row input {
+  max-width: 190px;
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
+
+.risk-error {
+  margin: 5px 0 0;
+  color: var(--err);
+  font-size: 11.5px;
+}
+
+.risk-result {
+  margin: 6px 0 0;
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.risk-warn {
+  color: var(--warn);
+}
+
+.risk-note {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+/* ---------- local activity ---------- */
+
+.activity {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.activity-item {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(9, 10, 12, 0.35);
+  padding: 10px;
+}
+
+.activity-summary {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.activity-time {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.activity-detail {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.activity-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.activity-link:hover {
+  text-decoration: none;
+  border-color: var(--muted);
+}
+
+.activity-network {
+  align-self: center;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
 @media (max-width: 560px) {
   .page {
     padding: 0 16px 44px;
@@ -687,5 +801,9 @@ select:focus {
 
   .fields {
     grid-template-columns: 1fr;
+  }
+
+  .risk-input-row input {
+    max-width: none;
   }
 }

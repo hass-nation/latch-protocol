@@ -9,13 +9,16 @@ import {
   mConStr1,
   mConStr2,
   mConStr3,
+  mint,
   type NetworkInput,
   output,
   pubKeyAddress,
   referenceInput,
+  resolveDataHash,
   resolveScriptHash,
   serializeAddressObj,
   spend,
+  toMeshUtxo,
   TxBuilder,
   type TxBuilderOptions,
   type Payer,
@@ -24,6 +27,7 @@ import {
 } from "@meshsdk/core";
 
 import {
+  type Blueprint,
   bundledBlueprint,
   findSettingsUtxo,
   findValidator,
@@ -32,6 +36,28 @@ import {
   type SettingsRef,
 } from "./contract.js";
 import { chainTime, decodeSettings } from "./settings.js";
+
+import {
+  collateralUnit,
+  DEFAULT_GRACE_PERIOD_MS,
+  DEFAULT_PROTOCOL_FEES,
+  DEFAULT_TTL_MS,
+  impliedApr,
+  LatchError,
+  MAX_ACCEPT_WINDOW_MS,
+  MAX_DURATION_MS,
+  MAX_FEE_BPS,
+  MAX_GRACE_PERIOD_MS,
+  MIN_FEE_LOVELACE,
+  protocolFee,
+  totalRepayment,
+  validateTerms,
+} from "./math.js";
+import type { LoanDatum, LoanTerms, ProtocolFees } from "./math.js";
+
+export * from "./math.js";
+
+const HASH28 = /^[0-9a-f]{56}$/;
 
 // Off-chain bindings for the Latch loan validator (on-chain/validators/latch.ak).
 // Like ./contract.ts, this module has no Node-only dependencies, so a browser
@@ -43,100 +69,33 @@ import { chainTime, decodeSettings } from "./settings.js";
 // throws a `LatchError` naming the problem, so a user sees "the loan is not due
 // yet" rather than a script failure.
 
-/** Longest loan term the validator accepts: 30 days, in milliseconds. */
-export const MAX_DURATION_MS = 2_592_000_000;
-
-/** How long an accept or repay transaction stays valid by default: 10 minutes. */
-export const DEFAULT_TTL_MS = 600_000;
-
-/**
- * Widest validity window an Accept transaction may use: 15 minutes. The
- * borrower controls the transaction's upper bound, which anchors `due_at`, so
- * the validator caps the window to keep the due date near the acceptance time.
- */
-export const MAX_ACCEPT_WINDOW_MS = 900_000;
-
-/**
- * Gap between the due time and the start of default claims, by default: one
- * hour. Repayment stays open during the grace period.
- */
-export const DEFAULT_GRACE_PERIOD_MS = 3_600_000;
-
-/** Longest grace period the validator parameters allow: 7 days, in ms. */
-export const MAX_GRACE_PERIOD_MS = 604_800_000;
-
-/** Highest protocol fee, in basis points of the repayment: 10%. */
-export const MAX_FEE_BPS = 1_000;
-
-/**
- * Smallest treasury payment the builder makes when the fee is on: 1 ADA. The
- * validator asks for bottom-up basis points; a separate treasury output must
- * still hold the ledger's minimum ADA, so small loans pay this floor instead.
- */
-export const MIN_FEE_LOVELACE = 1_000_000n;
-
-/** Immutable loan economics, shared by the Offer and Active states. */
-export type LoanTerms = {
-  /** Hex identifier of the offer, unique per lender. */
-  offerId: string;
-  /** Payment key hash of the lender. */
-  lender: string;
-  /** Optional key stake credential hash of the lender, or null. */
-  lenderStake: string | null;
-  /** Lovelace lent. */
-  principal: bigint;
-  /** Lovelace the borrower must pay back to the lender. */
-  repayment: bigint;
-  /** Loan term, counted from the accept transaction's upper validity bound. */
-  durationMs: bigint;
-  collateralPolicy: string;
-  /** Hex asset name. */
-  collateralName: string;
-  collateralQuantity: bigint;
-};
-
-export type LoanDatum =
-  | { state: "offer"; terms: LoanTerms }
-  | { state: "active"; terms: LoanTerms; borrower: string; dueAt: bigint };
-
 /** A Latch UTxO with its decoded datum. */
 export type LoanUtxo = { utxo: UTxO; datum: LoanDatum };
 
-/** Protocol fee parameters applied to the validator at deployment. */
-export type ProtocolFees = {
-  /** Payment key hash that receives the fee on repayment. */
-  treasuryKeyHash: string;
-  /** Fee in basis points of the repayment (0 to MAX_FEE_BPS). */
-  feeBps: number;
-};
+/** The offer-token minting policy derived from the blueprint. */
+export type OfferPolicyArtifacts = { cbor: string; policyId: string };
 
-/** No fee and a placeholder treasury: the defaults when none are configured. */
-export const DEFAULT_PROTOCOL_FEES: ProtocolFees = {
-  treasuryKeyHash: "00".repeat(28),
-  feeBps: 0,
-};
+/** Derive the unparameterized offer-token minting policy and its policy id. */
+export function deriveOfferPolicy(blueprint: Blueprint): OfferPolicyArtifacts {
+  const cbor = applyParamsToScript(findValidator(blueprint, "latch_offer.mint"), []);
+  return { cbor, policyId: resolveScriptHash(cbor, LANGUAGE_VERSION) };
+}
 
-export type LatchErrorCode =
-  | "NO_BLUEPRINT"
-  | "INVALID_TERMS"
-  | "INVALID_PARAMS"
-  | "NOT_A_LATCH_UTXO"
-  | "WRONG_STATE"
-  | "WRONG_SIGNER"
-  | "SETTINGS_NOT_FOUND"
-  | "PROTOCOL_PAUSED"
-  | "NOT_DUE"
-  | "PAST_DUE"
-  | "UNDERFUNDED";
-
-export class LatchError extends Error {
-  constructor(
-    readonly code: LatchErrorCode,
-    message: string,
-  ) {
-    super(message);
-    this.name = "LatchError";
-  }
+/** Parameter order of the Latch spend validator (must match latch.ak). */
+export function latchValidatorParams(
+  settings: SettingsRef,
+  fees: ProtocolFees,
+  gracePeriodMs: number,
+  offerPolicyId: string,
+): Array<string | number> {
+  return [
+    settings.policyId,
+    settings.tokenName,
+    fees.treasuryKeyHash,
+    fees.feeBps,
+    gracePeriodMs,
+    offerPolicyId,
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +138,12 @@ export const redeemers = {
   repay: (): Data => mConStr1([]),
   claimDefault: (): Data => mConStr2([]),
   cancelOffer: (): Data => mConStr3([]),
+};
+
+/** Redeemers of the offer-token minting policy: Create = 0, Burn = 1. */
+export const offerTokenRedeemers = {
+  create: (): Data => mConStr0([]),
+  burn: (): Data => mConStr1([]),
 };
 
 type PlutusJson = {
@@ -260,78 +225,23 @@ export function decodeLoanDatum(datumCbor: string): LoanDatum | null {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Checks the validator makes, done up front for a readable error.
-// ---------------------------------------------------------------------------
-
-const HEX = /^([0-9a-f]{2})*$/;
-const HASH28 = /^[0-9a-f]{56}$/;
-
-/** Throw INVALID_TERMS unless the validator would accept these terms. */
-export function validateTerms(terms: LoanTerms): void {
-  const problems: string[] = [];
-  if (!HEX.test(terms.offerId) || terms.offerId.length === 0 || terms.offerId.length > 64)
-    problems.push("offerId must be 1-32 bytes of hex");
-  if (!HASH28.test(terms.lender)) problems.push("lender must be a 28-byte key hash");
-  if (terms.lenderStake !== null && !HASH28.test(terms.lenderStake))
-    problems.push("lenderStake must be a 28-byte key hash or null");
-  if (terms.principal <= 0n) problems.push("principal must be positive");
-  if (terms.repayment < terms.principal)
-    problems.push("repayment must be at least the principal");
-  if (terms.durationMs <= 0n || terms.durationMs > BigInt(MAX_DURATION_MS))
-    problems.push(`duration must be between 1 ms and ${MAX_DURATION_MS} ms (30 days)`);
-  if (!HASH28.test(terms.collateralPolicy))
-    problems.push("collateral policy must be a 28-byte policy id (ADA cannot be collateral)");
-  if (!HEX.test(terms.collateralName) || terms.collateralName.length > 64)
-    problems.push("collateral asset name must be at most 32 bytes of hex");
-  if (terms.collateralQuantity <= 0n) problems.push("collateral quantity must be positive");
-  if (problems.length > 0) {
-    throw new LatchError("INVALID_TERMS", `Invalid loan terms: ${problems.join("; ")}`);
-  }
-}
-
-/**
- * The protocol fee the builder charges on a repayment of `repayment` lovelace:
- * `feeBps` basis points, rounded down, with a 1 ADA floor when the fee is on.
- * The floor keeps the treasury output at or above the ledger's minimum UTxO;
- * the validator only requires the basis-point amount, so paying the floor
- * always passes. Returns 0n when `feeBps` is 0.
- */
-export function protocolFee(repayment: bigint, feeBps: number): bigint {
-  if (feeBps === 0) return 0n;
-  const scaled = (repayment * BigInt(feeBps)) / 10_000n;
-  return scaled > MIN_FEE_LOVELACE ? scaled : MIN_FEE_LOVELACE;
-}
-
-/** What the borrower pays on repayment: the repayment plus the protocol fee. */
-export function totalRepayment(repayment: bigint, feeBps: number): bigint {
-  return repayment + protocolFee(repayment, feeBps);
-}
-
-/**
- * Simple interest implied by the terms, as an annual percentage: the spread
- * over the principal, scaled from the loan term to 365 days. The protocol fee
- * is not part of this figure: it goes to the treasury, not the lender.
- */
-export function impliedApr(terms: Pick<LoanTerms, "principal" | "repayment" | "durationMs">): number {
-  const spread = Number(terms.repayment - terms.principal) / Number(terms.principal);
-  return (spread * (365 * 86_400_000)) / Number(terms.durationMs) * 100;
-}
-
-/** The asset unit (policy id + hex name) of the collateral. */
-export function collateralUnit(terms: LoanTerms): string {
-  return terms.collateralPolicy + terms.collateralName;
-}
-
-function randomOfferId(): string {
-  const bytes = new Uint8Array(16);
-  globalThis.crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 function lovelaceOf(utxo: UTxO): bigint {
   const entry = utxo.output.amount.find((a) => a.unit === "lovelace");
   return BigInt(entry?.quantity ?? "0");
+}
+
+function assetQuantityOf(utxo: UTxO, unit: string): bigint {
+  const entry = utxo.output.amount.find((a) => a.unit === unit);
+  return BigInt(entry?.quantity ?? "0");
+}
+
+/**
+ * The offer token name derived from a wallet UTxO: blake2b-256 of the
+ * serialised OutputReference. Mirrors `offer_token_name` in latch_offer.ak.
+ * Because the seed UTxO can be spent only once, the name is unique.
+ */
+function offerTokenNameForSeed(seed: UTxO): string {
+  return resolveDataHash(mConStr0([seed.input.txHash, seed.input.outputIndex]));
 }
 
 function networkIdOf(network: NetworkInput): 0 | 1 {
@@ -388,7 +298,10 @@ export type CreateOfferInput = {
   /** Collateral asset unit: policy id followed by the hex asset name. */
   collateralUnit: string;
   collateralQuantity: bigint;
-  /** Hex offer id; random 16 bytes when omitted. */
+  /**
+   * Optional hex offer id. The id is derived from the seed UTxO (the 32-byte
+   * hash that names the offer token); a supplied value must match it.
+   */
   offerId?: string;
 };
 
@@ -401,6 +314,10 @@ export class LatchContract {
   readonly scriptHash: string;
   /** The enterprise address offers are posted to. */
   readonly scriptAddress: string;
+  /** The offer-token minting policy id applied to the validator. */
+  readonly offerPolicyId: string;
+  /** The unparameterized offer-token minting policy (CBOR). */
+  private readonly offerPolicyCbor: string;
   /** The protocol fee parameters applied to the validator. */
   readonly fees: ProtocolFees;
   /** The grace period after the due time, in milliseconds. */
@@ -438,24 +355,21 @@ export class LatchContract {
     this.fees = { treasuryKeyHash: fees.treasuryKeyHash, feeBps: fees.feeBps };
     this.gracePeriodMs = gracePeriodMs;
 
-    let code = input.compiledCode;
-    if (code === undefined) {
-      if (bundledBlueprint === null) {
-        throw new LatchError(
-          "NO_BLUEPRINT",
-          "No blueprint was bundled into this build. Build the on-chain component " +
-            "(`just -f on-chain/Justfile build`), then rebuild the off-chain one.",
-        );
-      }
-      code = findValidator(bundledBlueprint, "latch.spend");
+    if (bundledBlueprint === null) {
+      throw new LatchError(
+        "NO_BLUEPRINT",
+        "No blueprint was bundled into this build. Build the on-chain component " +
+          "(`just -f on-chain/Justfile build`), then rebuild the off-chain one.",
+      );
     }
-    this.scriptCbor = applyParamsToScript(code, [
-      input.settings.policyId,
-      input.settings.tokenName,
-      this.fees.treasuryKeyHash,
-      this.fees.feeBps,
-      this.gracePeriodMs,
-    ]);
+    const code = input.compiledCode ?? findValidator(bundledBlueprint, "latch.spend");
+    const offer = deriveOfferPolicy(bundledBlueprint);
+    this.offerPolicyCbor = offer.cbor;
+    this.offerPolicyId = offer.policyId;
+    this.scriptCbor = applyParamsToScript(
+      code,
+      latchValidatorParams(input.settings, this.fees, this.gracePeriodMs, this.offerPolicyId),
+    );
     this.scriptHash = resolveScriptHash(this.scriptCbor, LANGUAGE_VERSION);
     this.scriptAddress = this.builder.scriptAddress({
       code: this.scriptCbor,
@@ -465,6 +379,19 @@ export class LatchContract {
 
   private get script() {
     return { code: this.scriptCbor, version: LANGUAGE_VERSION } as const;
+  }
+
+  private get offerScript() {
+    return { code: this.offerPolicyCbor, version: LANGUAGE_VERSION } as const;
+  }
+
+  private burnOfferToken(offerId: string) {
+    return mint.plutus({
+      script: this.offerScript,
+      redeemer: { data: offerTokenRedeemers.burn() },
+      assets: { [offerId]: -1n },
+      label: "offerTokenBurn",
+    });
   }
 
   private async now(): Promise<number> {
@@ -519,6 +446,13 @@ export class LatchContract {
         `${utxo.input.txHash}#${utxo.input.outputIndex} is not a Latch loan at ${this.scriptAddress}`,
       );
     }
+    if (assetQuantityOf(utxo, this.offerPolicyId + datum.terms.offerId) !== 1n) {
+      throw new LatchError(
+        "MISSING_OFFER_TOKEN",
+        `${utxo.input.txHash}#${utxo.input.outputIndex} does not hold its one Latch offer token. ` +
+          "Only offers created with a valid thread token can move through the protocol.",
+      );
+    }
     return datum;
   }
 
@@ -527,7 +461,11 @@ export class LatchContract {
     const utxos = await this.input.provider.fetchAddressUTxOs(this.scriptAddress);
     return utxos.flatMap((utxo) => {
       const datum = utxo.output.plutusData ? decodeLoanDatum(utxo.output.plutusData) : null;
-      return datum === null ? [] : [{ utxo, datum }];
+      if (datum === null) return [];
+      // Ignore forged or legacy UTxOs that do not hold their one offer token.
+      return assetQuantityOf(utxo, this.offerPolicyId + datum.terms.offerId) === 1n
+        ? [{ utxo, datum }]
+        : [];
     });
   }
 
@@ -552,22 +490,54 @@ export class LatchContract {
         "collateralUnit must be a policy id followed by a hex asset name",
       );
     }
+    const { utxos } = await this.builder.readPayer(this.input.wallet);
+    const rawSeed = utxos[0];
+    if (rawSeed === undefined) {
+      throw new LatchError("UNDERFUNDED", "No UTxOs found in wallet to seed an offer.");
+    }
+    const seed = toMeshUtxo(rawSeed);
+    const offerId = offerTokenNameForSeed(seed);
+    if (offer.offerId !== undefined && offer.offerId !== offerId) {
+      throw new LatchError(
+        "INVALID_PARAMS",
+        "offerId is derived from the seed UTxO and cannot be chosen by the caller.",
+      );
+    }
+    const collateralPolicy = offer.collateralUnit.slice(0, 56);
+    if (collateralPolicy === this.offerPolicyId) {
+      throw new LatchError(
+        "INVALID_TERMS",
+        "The Latch offer-token policy cannot be used as collateral.",
+      );
+    }
     const terms: LoanTerms = {
-      offerId: offer.offerId ?? randomOfferId(),
+      offerId,
       lender: lender.keyHash,
       lenderStake: lender.stakeKeyHash,
       principal: offer.principal,
       repayment: offer.repayment,
       durationMs: offer.durationMs,
-      collateralPolicy: offer.collateralUnit.slice(0, 56),
+      collateralPolicy,
       collateralName: offer.collateralUnit.slice(56),
       collateralQuantity: offer.collateralQuantity,
     };
     validateTerms(terms);
     const built = await this.build([
+      // Spend the seed UTxO explicitly: the mint policy derives the unique
+      // token name from this spent reference.
+      spend.pubKey({ utxo: seed, label: "offerSeed" }),
+      mint.plutus({
+        script: this.offerScript,
+        redeemer: { data: offerTokenRedeemers.create() },
+        assets: { [terms.offerId]: 1n },
+        label: "offerToken",
+      }),
       output({
         address: this.scriptAddress,
-        value: { lovelace: terms.principal },
+        value: {
+          lovelace: terms.principal,
+          [this.offerPolicyId + terms.offerId]: 1n,
+        },
         datum: { type: "inline", data: loanDatumToData({ state: "offer", terms }) },
         label: "offer",
       }),
@@ -639,7 +609,10 @@ export class LatchContract {
       output({
         // Same address as the offer, stake part included: the validator checks it.
         address: offerUtxo.output.address,
-        value: { [collateralUnit(terms)]: terms.collateralQuantity },
+        value: {
+          [collateralUnit(terms)]: terms.collateralQuantity,
+          [this.offerPolicyId + terms.offerId]: 1n,
+        },
         datum: {
           type: "inline",
           data: loanDatumToData({ state: "active", terms, borrower: borrower.keyHash, dueAt }),
@@ -709,6 +682,7 @@ export class LatchContract {
         redeemer: { data: redeemers.repay() },
         label: "loan",
       }),
+      this.burnOfferToken(terms.offerId),
       output({
         address: this.addressOfKey(terms.lender, terms.lenderStake),
         value: { lovelace: terms.repayment },
@@ -756,6 +730,7 @@ export class LatchContract {
         redeemer: { data: redeemers.claimDefault() },
         label: "loan",
       }),
+      this.burnOfferToken(datum.terms.offerId),
       output({
         address: lender.address,
         value: { [collateralUnit(datum.terms)]: datum.terms.collateralQuantity },
@@ -783,6 +758,7 @@ export class LatchContract {
         redeemer: { data: redeemers.cancelOffer() },
         label: "offer",
       }),
+      this.burnOfferToken(datum.terms.offerId),
       output({
         address: lender.address,
         value: { lovelace: datum.terms.principal },
