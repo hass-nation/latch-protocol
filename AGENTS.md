@@ -67,6 +67,10 @@ Transaction building & submission. It **consumes** `blueprint/plutus.json` and r
 
 A local throwaway chain for development and integration tests. Its `dev` is a **provider** of the `.env` connection vars. Official docs: https://devkit.yaci.xyz
 
+### Frontend - React + Vite (`frontend/`, TypeScript)
+
+The Gate D judging demo. It **consumes** the off-chain package (`latch-protocol-off-chain`, built from `off-chain/`), so it reuses the same Latch builders and the blueprint bundled into them; it never imports `on-chain/` source. Configuration is `VITE_*` in `frontend/.env.local`, and with no provider key it shows clearly labelled sample rows instead of the chain. `just frontend` builds the blueprint and the off-chain package, then serves it: the deliberate exception to rule 4, because PLAN.md Gate D requires one command that serves the demo.
+
 ## Specification (`spec/`)
 
 `spec/` holds the protocol's specification as plain Markdown: actors, assets, validators, transactions and invariants. It is the statement of intent the code is reviewed against. **Read the relevant spec before changing a validator or transaction, and update it in the same change.** If the code and the spec disagree, flag it rather than silently picking one.
