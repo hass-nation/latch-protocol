@@ -11,7 +11,7 @@ The MVP supports one loan per offer, one collateral asset per loan, exact repaym
 - **Lender:** funds an offer, receives repayment, or claims default collateral.
 - **Borrower:** accepts an offer, receives loan ADA, and repays to recover collateral.
 - **Offer UTxO:** loan ADA held at the validator with immutable terms in an inline datum.
-- **Active loan UTxO:** loan ADA plus borrower collateral held at the validator, with borrower and due time recorded.
+- **Active loan UTxO:** borrower collateral (plus the minimum ADA the ledger requires) held at the validator, with borrower and due time recorded. The loan ADA itself is paid out to the borrower on acceptance.
 - **Collateral:** one native asset identified by policy ID and asset name, with a fixed quantity.
 - **Repayment:** exact lovelace amount selected by the lender when creating the offer.
 
@@ -34,11 +34,11 @@ The lender locks at least the configured loan lovelace at the validator and supp
 
 ### Accept
 
-The borrower signs and supplies exactly the collateral quantity in the Offer datum. The transaction consumes one Offer UTxO and creates one Active UTxO at the same validator with the same offer identifier and terms, the borrower credential recorded, and the required collateral present. The loan lovelace is paid to the borrower. No other output may be treated as the active continuation. The loan terms cannot be changed during acceptance.
+The borrower signs and supplies at least the collateral quantity in the Offer datum. The transaction consumes one Offer UTxO and creates one Active UTxO at the same address (same payment and stake credential) with the same offer identifier and terms, the borrower credential recorded, and the required collateral present. The loan lovelace is paid to the borrower. Exactly one output at the validator may carry a Latch datum for that offer identifier, and it must be that Active UTxO. The loan terms cannot be changed during acceptance. Acceptance is rejected while the Contracts Library Settings `pause_protocol` flag is set; repayment, default claims and cancellation are not affected by the pause.
 
 ### Repay
 
-The borrower signs before the due time. The transaction consumes the Active UTxO, pays at least the exact repayment lovelace amount to the lender's payment credential, and returns the exact collateral quantity to the borrower's payment credential. No active continuation for that offer identifier may remain. Extra ADA used for fees is not part of repayment.
+The borrower signs before the due time. The transaction consumes the Active UTxO, pays at least the exact repayment lovelace amount to the lender's payment credential, and returns at least the collateral quantity to the borrower's payment credential. No active continuation for that offer identifier may remain. Extra ADA used for fees is not part of repayment.
 
 ### Default claim
 
@@ -46,7 +46,7 @@ The lender signs after the due time. The transaction consumes the Active UTxO an
 
 ### Cancel offer
 
-The lender signs and may consume only an Offer UTxO, receiving the escrowed loan ADA back. Active loans cannot be cancelled.
+The lender signs and may consume only an Offer UTxO, receiving at least the loan lovelace back. No output at the validator may carry a Latch datum for that offer identifier. Active loans cannot be cancelled.
 
 Time checks use the transaction validity interval, not a timestamp supplied by the redeemer. Accept must establish a due time from the interval upper bound plus the fixed duration. Repay must have an upper bound no later than due time; default claim must have a lower bound strictly later than due time. Validators must reject unbounded or ambiguous intervals where the relevant bound is absent.
 
@@ -59,6 +59,10 @@ Time checks use the transaction validity interval, not a timestamp supplied by t
 5. **Default is time-gated:** only the lender can claim collateral after the recorded due time.
 6. **No ambiguous continuation:** each offer/active transition produces at most one continuation for the same offer identifier.
 7. **No hidden price assumption:** collateral quantity and repayment terms are explicit in the datum; the contract does not infer market prices.
+
+## Double satisfaction
+
+Each Latch transaction may spend exactly one UTxO locked by the Latch script. The check counts inputs by the script's payment credential, so the same script under a different stake credential still counts. This stops one repayment, payout or collateral output from satisfying two loans at once.
 
 ## Threat model and limits
 

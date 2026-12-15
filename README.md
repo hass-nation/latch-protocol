@@ -24,6 +24,7 @@ Emergency pause from Contracts Library blocks new acceptances while leaving repa
 
 - An Aiken spending validator for Offer and Active states is in `on-chain/validators/latch.ak`.
 - It checks lender/borrower signatures, loan terms, collateral quantities, a single Latch input per transaction, the time boundary, and the Contracts Library pause setting on acceptance.
+- `aiken check` runs 38 Latch validator tests covering every transition and the main failure cases (wrong signer, short payment or collateral, changed terms, early default, late repayment, pause, missing or duplicate continuations, and two loans in one transaction).
 - GitHub Actions runs `aiken check` and `aiken build`; check the Actions tab for the current result.
 - The generated gift-card implementation and CLI are still present as scaffold code. The Latch validator is not yet connected to a Latch transaction builder or web app.
 - No test-network deployment, script address, policy ID, or end-to-end demo is claimed yet.
@@ -51,8 +52,8 @@ The GitHub Actions workflow runs the same on-chain checks for pushes to `main` a
 
 - [x] Select a distinct Cardano-native project concept and document its threat model.
 - [x] Add the first Latch state validator and continuous Aiken checks.
-- [ ] Compile and resolve all validator diagnostics.
-- [ ] Add adversarial tests for all transitions and invalid states.
+- [x] Compile and resolve all validator diagnostics.
+- [x] Add adversarial tests for all transitions and invalid states.
 - [ ] Implement off-chain offer, accept, repay, default, and cancel transactions.
 - [ ] Run the full flow on testnet and publish script details.
 - [ ] Record a short end-to-end demo.
