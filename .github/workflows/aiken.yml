@@ -72,6 +72,6 @@ jobs:
       - name: Type-check and build the frontend
         working-directory: frontend
         run: |
-          npm install --nofund --no-audit
+          npm install --no-fund --no-audit
           npm run typecheck
           npm run build
