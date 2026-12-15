@@ -1,0 +1,41 @@
+# Frontend component (React + Vite) - the Gate D judging demo.
+# Part of latch-protocol
+#
+# Reads the blueprint through the off-chain package (built from ../off-chain)
+# and never imports on-chain source. Configuration comes from .env.local; see
+# .env.example.
+#
+#   just -f frontend/Justfile dev      # http://localhost:5173
+#   just -f frontend/Justfile build    # type-check + production build
+
+# Install dependencies only when needed - node_modules is missing, or
+# package.json changed since the last install. A clean build needs the on-chain
+# blueprint and the off-chain package's dist/ - `just build` from the root does
+# both before this component.
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+_deps:
+    @test -f ../blueprint/plutus.json || (echo "No blueprint. Build it on-chain first: just -f on-chain/Justfile build" && exit 1)
+    @test -f ../off-chain/dist/index.js || (echo "The off-chain package is not built. Run: just -f off-chain/Justfile build" && exit 1)
+
+# Type-check and production build into dist/.
+build: _install _deps
+    @npm run --silent build
+
+# Type-check only (the app has no unit-test runner of its own; the transaction
+# logic it calls is covered by the off-chain tests).
+test: _install _deps
+    @npm run --silent typecheck
+
+# Serve the demo at http://localhost:5173 with hot reload. Long-running:
+# Ctrl-C to stop.
+dev: _install _deps
+    npm run dev
+
+# Preview the production build on http://localhost:4173.
+preview: build
+    npm run preview
+
+clean:
+    @rm -rf node_modules dist

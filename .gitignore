@@ -7,6 +7,8 @@ dist/
 
 # Dependencies
 node_modules/
+# No lockfile is committed: versions are pinned in each package.json.
+package-lock.json
 
 # Environment
 .env.local
