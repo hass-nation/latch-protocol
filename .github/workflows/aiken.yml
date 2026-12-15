@@ -27,3 +27,26 @@ jobs:
       - name: Build blueprint
         working-directory: on-chain
         run: aiken build
+
+  off-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Aiken toolchain
+        run: npm install --global @aiken-lang/aiken@1.1.24
+      - name: Build blueprint
+        working-directory: on-chain
+        run: |
+          aiken build
+          cp -f plutus.json ../blueprint/plutus.json
+      - name: Install off-chain dependencies
+        working-directory: off-chain
+        run: npm install --no-fund --no-audit
+      - name: Type-check and test off-chain builders
+        working-directory: off-chain
+        run: |
+          npm run typecheck
+          npm test

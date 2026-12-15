@@ -56,6 +56,33 @@ create token lovelace: _install
 redeem txhash: _install
     npx tsx src/cli.ts redeem {{txhash}}
 
+# Latch loans. Each <ref> is <txHash>#<outputIndex> of a loan UTxO.
+# List every offer and active loan at the Latch script.
+loans: _install
+    npx tsx src/cli.ts loans
+
+# Post an offer: lend <principal> lovelace, repaid with <repayment> lovelace
+# <duration_ms> after acceptance, against <quantity> of <collateral_unit>
+# (policy id + hex asset name).
+offer principal repayment duration_ms collateral_unit quantity: _install
+    npx tsx src/cli.ts offer {{principal}} {{repayment}} {{duration_ms}} {{collateral_unit}} {{quantity}}
+
+# Accept an offer as the borrower: lock collateral, receive the principal.
+accept ref: _install
+    npx tsx src/cli.ts accept {{ref}}
+
+# Repay an active loan before its due time and recover the collateral.
+repay ref: _install
+    npx tsx src/cli.ts repay {{ref}}
+
+# Claim the collateral of a loan that was not repaid by its due time.
+claim ref: _install
+    npx tsx src/cli.ts claim {{ref}}
+
+# Withdraw an offer nobody accepted.
+cancel ref: _install
+    npx tsx src/cli.ts cancel {{ref}}
+
 clean:
     @rm -rf node_modules dist
 

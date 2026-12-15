@@ -60,6 +60,17 @@ Time checks use the transaction validity interval, not a timestamp supplied by t
 6. **No ambiguous continuation:** each offer/active transition produces at most one continuation for the same offer identifier.
 7. **No hidden price assumption:** collateral quantity and repayment terms are explicit in the datum; the contract does not infer market prices.
 
+## Off-chain transactions
+
+`off-chain/src/latch.ts` builds each transaction. These are choices the builders make within what the validator allows:
+
+- **Due time:** Accept sets the transaction's upper validity bound to the start of a slot, about 10 minutes ahead by default. It writes `due_at` as that bound plus the duration, which is the value the validator recomputes.
+- **Repay window:** Repay's upper bound is the earlier of 10 minutes from now and the due time. The builder refuses once no whole slot is left before the due time.
+- **Default claim:** the lower bound is `due_at + 1` ms, so the validator sees a lower bound strictly after the due time.
+- **Lender payout address:** the datum records only the lender's payment key hash, so Repay pays the lender at the enterprise address for that key (no stake credential). The funds are the lender's, but they are not delegated until moved.
+- **Offer id:** 16 random bytes unless the caller supplies one.
+- **Before building:** each builder checks state, signer, timing, funding and the pause flag, and stops with a named error instead of submitting a transaction the validator would reject.
+
 ## Double satisfaction
 
 Each Latch transaction may spend exactly one UTxO locked by the Latch script. The check counts inputs by the script's payment credential, so the same script under a different stake credential still counts. This stops one repayment, payout or collateral output from satisfying two loans at once.

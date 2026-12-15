@@ -26,13 +26,14 @@ Emergency pause from Contracts Library blocks new acceptances while leaving repa
 - It checks lender/borrower signatures, loan terms, collateral quantities, a single Latch input per transaction, the time boundary, and the Contracts Library pause setting on acceptance.
 - `aiken check` runs 38 Latch validator tests covering every transition and the main failure cases (wrong signer, short payment or collateral, changed terms, early default, late repayment, pause, missing or duplicate continuations, and two loans in one transaction).
 - GitHub Actions runs `aiken check` and `aiken build`; check the Actions tab for the current result.
-- The generated gift-card implementation and CLI are still present as scaffold code. The Latch validator is not yet connected to a Latch transaction builder or web app.
+- MeshJS transaction builders for offer, accept, repay, default claim and cancel are in `off-chain/src/latch.ts`, with CLI commands (`just -f off-chain/Justfile --list`). Offline tests build each transaction and run the compiled validator over it. They have not yet been run against a live devnet or testnet.
+- The generated gift-card example and its CLI commands are still present as scaffold code. There is no web app yet.
 - No test-network deployment, script address, policy ID, or end-to-end demo is claimed yet.
 
 ## Repository layout
 
 - `on-chain/` — Aiken validator source and generated blueprint
-- `off-chain/` — generated MeshJS scaffold; Latch transaction builders are pending
+- `off-chain/` — MeshJS Latch transaction builders and CLI (plus the generated gift-card example)
 - `devnet/` — Yaci DevKit integration environment
 - `spec/latch.md` — protocol states, transitions, limits, and invariants
 
@@ -54,7 +55,7 @@ The GitHub Actions workflow runs the same on-chain checks for pushes to `main` a
 - [x] Add the first Latch state validator and continuous Aiken checks.
 - [x] Compile and resolve all validator diagnostics.
 - [x] Add adversarial tests for all transitions and invalid states.
-- [ ] Implement off-chain offer, accept, repay, default, and cancel transactions.
+- [x] Implement off-chain offer, accept, repay, default, and cancel transactions (offline-tested; devnet run pending).
 - [ ] Run the full flow on testnet and publish script details.
 - [ ] Record a short end-to-end demo.
 
